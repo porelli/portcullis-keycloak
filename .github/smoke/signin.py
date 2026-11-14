@@ -1196,15 +1196,30 @@ def totp_main():
         page.goto(authorize_url(FRESH_CLIENT, pc_method="totp"))
         page.wait_for_load_state("domcontentloaded")
         forced = page.locator("#password").count() == 1
-        if page.locator("#otp").count() == 1:
-            page.fill("#otp", fresh_code(otp, used))
+        if forced:
+            # A forced primary: complete it too, so the flow ends either way.
+            user = page.locator("#username")
+            if user.count() == 1 and user.is_editable():
+                user.fill("carol")
+            page.fill("#password", password)
             page.locator("#kc-login").click()
             page.wait_for_load_state("domcontentloaded")
-            time.sleep(1)
+        # The SSO session already holds a code from the step-up above, so the cookie may sign in without
+        # asking again; when the code form shows, type it. Either way the flow must complete without pc_fresh.
+        if page.locator("#otp").count() == 1:
+            page.fill("#otp", fresh_code(otp, used))
+            with page.expect_navigation(url="http://localhost:18081/**", timeout=30000):
+                page.locator("#kc-login").click()
         code = code_of(landed_since(before) or "")
-        claims = id_token_of(code, FRESH_CLIENT) if code else {}
-        check(forced or "pc_fresh" not in claims,
-              f"totp_fresh_code_alone: no pc_fresh from a code alone (forced primary {forced}, got {claims.get('pc_fresh')!r})")
+        check(code is not None, "totp_fresh_code_alone: the sign-in completes (an authorization code from smoke-fresh)")
+        claims = id_token_of(code, FRESH_CLIENT) if code else None
+        check(claims is not None and claims.get("sub") is not None, "totp_fresh_code_alone: smoke-fresh returns an ID token")
+        if forced:
+            check(claims is not None and claims.get("pc_fresh") == "totp",
+                  f"totp_fresh_code_alone: a forced primary then the code gives pc_fresh=totp (got {(claims or {}).get('pc_fresh')!r})")
+        else:
+            check(claims is not None and "pc_fresh" not in claims,
+                  f"totp_fresh_code_alone: a code alone gives no pc_fresh (got {(claims or {}).get('pc_fresh')!r})")
 
         # The fresh auth the Hub's popup asks for under a {totp} fresh set (prompt=login, max_age=0,
         # pc_method=totp): the password first, then the code; pc_fresh=totp, amr pwd + otp.
