@@ -112,6 +112,100 @@ class OfferTest {
         assertEquals(List.of("portcullis-passkey", "portcullis-x509:yubikey_cert"), offered(admin, on), "admin never gets a password");
     }
 
+    /** The code's row only with a known person who may use one and has one, totp on and allowed. */
+    @Test
+    void otpOnlyWithKnownUserAndCredential() {
+        SigninConfig on = Configs.of(Configs.WITH_TOTP, false, "", "");
+        Flow nobody = new Flow();
+        assertFalse(offeredWithOtp(nobody, on).contains("portcullis-otp"), "nobody known");
+        Flow none = new Flow();
+        none.user = none.person("u-alice", "alice").model;
+        assertFalse(offeredWithOtp(none, on).contains("portcullis-otp"), "no otp credential");
+        Flow alice = new Flow();
+        alice.user = alice.person("u-alice", "alice").otp("otp-1", "phone").model;
+        assertFalse(offeredWithOtp(alice, on).contains("portcullis-otp"), "known, but no other method completed yet");
+        alice.completed("pwd");
+        assertEquals(List.of("portcullis-passkey", "portcullis-password-form", "portcullis-otp"), offeredWithOtp(alice, on));
+        Flow off = new Flow();
+        off.user = off.person("u-alice", "alice").otp("otp-1", "phone").model;
+        off.completed("pwd");
+        assertFalse(offeredWithOtp(off, Configs.of(Configs.WITH_PASSWORD, false, "", "")).contains("portcullis-otp"), "totp off");
+        Flow asked = new Flow();
+        asked.user = asked.person("u-alice", "alice").otp("otp-1", "phone").model;
+        asked.completed("pwd");
+        asked.clientNotes.put(PcMethod.CLIENT_NOTE, "security_key");
+        assertFalse(offeredWithOtp(asked, on).contains("portcullis-otp"), "pc_method asks another");
+        Flow code = new Flow();
+        code.user = code.person("u-alice", "alice").otp("otp-1", "phone").model;
+        code.completed("pwd");
+        code.clientNotes.put(PcMethod.CLIENT_NOTE, "totp");
+        assertEquals(List.of("portcullis-otp"), offeredWithOtp(code, on).stream().filter(s -> !s.equals("portcullis-passkey")).toList());
+        Flow admin = new Flow();
+        admin.user = admin.person("u-admin", "admin").otp("otp-1", "phone").model;
+        admin.completed("hwk");
+        assertFalse(offeredWithOtp(admin, on).contains("portcullis-otp"), "admin");
+    }
+
+    /**
+     * Keycloak's "Try another way" page rebuilds its list from the flow's
+     * unprocessed executions, not from this filter: while the code can't be
+     * used, portcullis-otp's execution is marked SKIPPED, so a cold page never
+     * lists it; once a primary method is done (after the template's reset) it
+     * isn't marked, and the page can list it.
+     */
+    @Test
+    void coldTryAnotherWayNeverListsTheCode() {
+        SigninConfig on = Configs.of(Configs.WITH_TOTP, false, "", "");
+        AuthenticationExecutionModel otpExec = new AuthenticationExecutionModel();
+        otpExec.setId("exec-otp-current");
+        otpExec.setAuthenticator(OtpAuthenticatorFactory.PROVIDER_ID);
+        AuthenticationExecutionModel sub = new AuthenticationExecutionModel();
+        sub.setId("exec-sub");
+        sub.setAuthenticatorFlow(true);
+        sub.setFlowId("flow-signin");
+
+        // Cold: nobody known (pc_method=totp asked, as group-gate's step-up does).
+        Flow cold = new Flow();
+        cold.flows.put("flow-top", List.of(sub));
+        cold.flows.put("flow-signin", List.of(otpExec));
+        cold.clientNotes.put(PcMethod.CLIENT_NOTE, "totp");
+        offeredWithOtp(cold, on);
+        assertEquals(org.keycloak.sessions.CommonClientSessionModel.ExecutionStatus.SKIPPED, cold.executionStatus.get("exec-otp-current"),
+                "hidden from the stock list");
+
+        // Known with a code, but no primary yet: hidden too.
+        Flow known = new Flow();
+        known.flows.put("flow-top", List.of(sub));
+        known.flows.put("flow-signin", List.of(otpExec));
+        known.user = known.person("u-alice", "alice").otp("otp-1", "phone").model;
+        offeredWithOtp(known, on);
+        assertEquals(org.keycloak.sessions.CommonClientSessionModel.ExecutionStatus.SKIPPED, known.executionStatus.get("exec-otp-current"));
+
+        // After a password: not marked, the page may list it.
+        Flow after = new Flow();
+        after.flows.put("flow-top", List.of(sub));
+        after.flows.put("flow-signin", List.of(otpExec));
+        after.user = after.person("u-alice", "alice").otp("otp-1", "phone").model;
+        after.completed("pwd");
+        offeredWithOtp(after, on);
+        assertFalse(after.executionStatus.containsKey("exec-otp-current"), "usable: never marked");
+
+        // An execution that already ran keeps its own status.
+        Flow ran = new Flow();
+        ran.flows.put("flow-top", List.of(sub));
+        ran.flows.put("flow-signin", List.of(otpExec));
+        ran.executionStatus.put("exec-otp-current", org.keycloak.sessions.CommonClientSessionModel.ExecutionStatus.ATTEMPTED);
+        offeredWithOtp(ran, on);
+        assertEquals(org.keycloak.sessions.CommonClientSessionModel.ExecutionStatus.ATTEMPTED, ran.executionStatus.get("exec-otp-current"));
+    }
+
+    private static List<String> offeredWithOtp(Flow f, SigninConfig cfg) {
+        f.selections = new ArrayList<>(List.of(option(f, PasskeyAuthenticatorFactory.PROVIDER_ID),
+                option(f, PasswordFormFactory.PROVIDER_ID), option(f, OtpAuthenticatorFactory.PROVIDER_ID)));
+        Offer.usableOnly(f.context, cfg);
+        return f.selections.stream().map(o -> o.getAuthenticationExecution().getAuthenticator()).toList();
+    }
+
     @Test
     void browserExecutionOfferedOnlyWhenBrowserCertOn() {
         SigninConfig on = Configs.of(X509AuthenticatorTest.ALL, false, "", "");

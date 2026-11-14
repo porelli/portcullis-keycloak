@@ -28,12 +28,13 @@
             </p>
             <ul>
                 <#list portcullis.alternatives as alternative>
-                    <li><@methods list=alternative.methods/><#if alternative.notSetUp> <span class="portcullis-sub">— ${msg("portcullisNeedsStrongerNotSetUp")}</span></#if></li>
+                    <li><@methods list=alternative.methods/><#if alternative.notSetUp> <span class="portcullis-sub">— ${msg("portcullisNeedsStrongerNotSetUp")}</span><#elseif alternative.noAuthenticator> <span class="portcullis-sub">— ${msg("portcullisNeedsStrongerNoAuthenticator")}</span></#if></li>
                 </#list>
             </ul>
             <p>
                 <#if portcullis.setUpPasskey><a id="portcullis-set-up-passkey" class="${(properties.kcButtonPrimaryClass)!""}" href="${portcullis.signinUrl}">${msg("portcullisSetUpPasskey")}</a></#if>
                 <#if portcullis.setUpSecurityKey><a id="portcullis-set-up-security-key" class="${(properties.kcButtonPrimaryClass)!""}" href="${portcullis.signinUrl}">${msg("portcullisSetUpSecurityKey")}</a></#if>
+                <#if portcullis.setUpAuthenticator><a id="portcullis-set-up-authenticator" class="${(properties.kcButtonPrimaryClass)!""}" href="${portcullis.signinUrl}">${msg("portcullisSetUpAuthenticator")}</a></#if>
                 <a id="portcullis-sign-in-methods" class="${(properties.kcButtonDefaultClass)!""}" href="${portcullis.signinUrl}">${msg("portcullisSignInMethods")}</a>
                 <#if portcullis.askAdmin><span class="portcullis-sub">${msg("portcullisAskAdmin")}</span></#if>
             </p>

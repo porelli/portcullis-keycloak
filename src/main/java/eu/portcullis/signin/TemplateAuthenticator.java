@@ -46,7 +46,8 @@ import org.keycloak.sessions.AuthenticationSessionModel;
  * person and the executions completed so far kept, so an {@code all}
  * template is met step by step. Candidates as group-gate's step-up (§5):
  * for each alternative lacking exactly one method, that method — a passkey
- * kind only when the person has one (their Keycloak credentials), a password
+ * kind or a code ({@code totp}) only when the person has one (their Keycloak
+ * credentials; a code also only for an account that may use one), a password
  * or a YubiKey certificate (unknown) only when it can be completed here (a
  * password for an account that may use one; a certificate presented on this
  * request that Keycloak's X.509 mapping resolves to this person); the first
@@ -65,8 +66,9 @@ import org.keycloak.sessions.AuthenticationSessionModel;
  *
  * <p>It also writes {@link FreshMapper#NOTE}, the method that signed in
  * this authentication ({@code portcullis.passkey.kind},
- * {@code portcullis.x509.method} or {@code portcullis.password.method}; the
- * strongest by D1 strength while on when several ran — e.g. a password then
+ * {@code portcullis.x509.method}, {@code portcullis.otp.method} or
+ * {@code portcullis.password.method}; the strongest by D1 strength while on
+ * when several ran — e.g. a password then
  * a step-up passkey; else {@code none}), as a client note: the only input of
  * {@code portcullis-fresh}.
  *
@@ -93,7 +95,7 @@ public class TemplateAuthenticator implements Authenticator {
 
     /** Notes carried over a step's flow reset (Keycloak's reset clears every authentication note). */
     private static final List<String> KEPT_NOTES = List.of(PasskeyAuthenticator.KIND_NOTE, X509Authenticator.METHOD_NOTE,
-            PasswordForm.METHOD_NOTE, CookieAuthenticator.SSO_NOTE);
+            PasswordForm.METHOD_NOTE, OtpAuthenticator.METHOD_NOTE, CookieAuthenticator.SSO_NOTE);
     /** The Keycloak env naming the Sign-in page (core: {@code https://people.<domain>/signin}). */
     static final String SIGNIN_URL_ENV = "PORTCULLIS_SIGNIN_URL";
 
@@ -149,6 +151,9 @@ public class TemplateAuthenticator implements Authenticator {
         Optional<Rule> template = cfg.templateForClient(clientId);
         if (template.isEmpty()) {
             // unlisted (and the file is valid): group-gate, mcp-gate or the Hub check it
+            if (!impersonated && askCode(context, user, cfg)) {
+                return;
+            }
             succeed(context, Methods.ofAuthentication(context.getRealm(), authSession, cfg), cfg);
             return;
         }
@@ -162,6 +167,9 @@ public class TemplateAuthenticator implements Authenticator {
         }
         Set<String> have = Methods.ofAuthentication(context.getRealm(), authSession, cfg);
         if (rule.satisfiedBy(have)) {
+            if (!impersonated && askCode(context, user, cfg)) {
+                return;
+            }
             succeed(context, have, cfg);
             return;
         }
@@ -183,6 +191,7 @@ public class TemplateAuthenticator implements Authenticator {
         Predicate<String> completable = m -> switch (m) {
             case "password" -> !PasswordForm.refused(user.getUsername());
             case "yubikey_cert", "browser_cert" -> certificateIsTheirs(context, user, m);
+            case "totp" -> OtpAuthenticator.usable(user, cfg);
             default -> false;
         };
         boolean broker = inBrokerFlow(authSession);
@@ -197,6 +206,29 @@ public class TemplateAuthenticator implements Authenticator {
                 setUp, cfg.addStronger(), signinPage(context, env));
         Response response = context.form().setAttribute(ATTRIBUTE, page).createForm(PAGE);
         context.forceChallenge(response);
+    }
+
+    /**
+     * {@code pc_method=totp} on the authorize request ends with the code: when
+     * this authentication hasn't run it yet ({@link #ranMethods}), the person
+     * may use one ({@link OtpAuthenticator#usable}) and it wasn't asked
+     * before, the flow runs again asking for it (after the primary method that
+     * just completed); true when asked. Otherwise the sign-in ends as it is
+     * (fresh auth then gets the stronger method that ran; the Hub or the gate
+     * refuses what it doesn't accept).
+     */
+    private boolean askCode(AuthenticationFlowContext context, UserModel user, SigninConfig cfg) {
+        AuthenticationSessionModel a = context.getAuthenticationSession();
+        if (user == null || inBrokerFlow(a) || !PcMethod.clientAsksCode(a) || ranMethods(a, cfg).contains(OtpAuthenticator.TOTP)
+                || !OtpAuthenticator.usable(user, cfg) || !OtpAuthenticator.primaryDone(context, cfg)) {
+            return false;
+        }
+        Set<String> asked = asked(a);
+        if (asked.contains(OtpAuthenticator.TOTP)) {
+            return false;
+        }
+        ask(context, OtpAuthenticator.TOTP, asked);
+        return true;
     }
 
     /** The methods of the rule's alternatives the session lacks, in the method table's order. */
@@ -253,6 +285,9 @@ public class TemplateAuthenticator implements Authenticator {
         if (PasswordForm.PASSWORD.equals(a.getAuthNote(PasswordForm.METHOD_NOTE))) {
             found.add(PasswordForm.PASSWORD);
         }
+        if (OtpAuthenticator.TOTP.equals(a.getAuthNote(OtpAuthenticator.METHOD_NOTE))) {
+            found.add(OtpAuthenticator.TOTP);
+        }
         Set<String> out = new LinkedHashSet<>();
         for (String m : Methods.IDS) {
             if (found.contains(m) && cfg.on(m)) {
@@ -290,9 +325,15 @@ public class TemplateAuthenticator implements Authenticator {
         return out;
     }
 
-    /** The passkey kinds the person has set up (switched-on ones only). */
+    /**
+     * The methods the person has set up themselves (switched-on ones only):
+     * {@code totp} for an {@code otp} credential, and the passkey kinds.
+     */
     static Set<String> setUp(UserModel user, SigninConfig cfg) {
         Set<String> out = new LinkedHashSet<>();
+        if (cfg.on(OtpAuthenticator.TOTP) && OtpAuthenticator.hasCode(user)) {
+            out.add(OtpAuthenticator.TOTP);
+        }
         for (String k : Methods.PASSKEY_KINDS) {
             if (cfg.on(k) && user.credentialManager().getStoredCredentialsByTypeStream(PasskeyClassifier.typeOf(k)).findAny().isPresent()) {
                 out.add(k);
@@ -347,15 +388,25 @@ public class TemplateAuthenticator implements Authenticator {
     /**
      * The method that signed in this authentication (the strongest one,
      * while on: {@code yubikey_cert > security_key > passkey_device >
-     * browser_cert > passkey_synced > password}, the method table's order),
-     * else {@code none}.
+     * browser_cert > passkey_synced > totp > password}, the method table's
+     * order),
+     * else {@code none}. Only this authentication's own notes count, never an
+     * SSO session's earlier methods; and a code counts only together with a
+     * primary method that also ran in this authentication: a code alone (the
+     * SSO session supplying the primary, e.g. the fresh-auth client opened
+     * with {@code pc_method=totp} but without {@code prompt=login}) gives
+     * {@code none}, so it never mints a fresh proof.
      */
     static String freshMethod(AuthenticationSessionModel a, SigninConfig cfg) {
+        Set<String> ran = ranMethods(a, cfg);
         String best = NONE;
-        for (String m : ranMethods(a, cfg)) {
+        for (String m : ran) {
             if (NONE.equals(best) || Methods.rank(m) > Methods.rank(best)) {
                 best = m;
             }
+        }
+        if (OtpAuthenticator.TOTP.equals(best) && ran.size() == 1) {
+            return NONE;
         }
         return best;
     }
@@ -425,6 +476,11 @@ public class TemplateAuthenticator implements Authenticator {
 
     /** {@link #signinPage(AuthenticationFlowContext)} with the environment env. */
     static String signinPage(AuthenticationFlowContext context, Function<String, String> env) {
+        return signinPage(env, () -> accountUrl(context));
+    }
+
+    /** The env's {@code PORTCULLIS_SIGNIN_URL} when it is an http(s) URL, else fallback's. */
+    static String signinPage(Function<String, String> env, Supplier<String> fallback) {
         String v;
         try {
             v = env.apply(SIGNIN_URL_ENV);
@@ -438,14 +494,19 @@ public class TemplateAuthenticator implements Authenticator {
                 return v;
             }
         }
-        return accountUrl(context);
+        return fallback.get();
     }
 
     /** The account console's signing-in page of this realm. */
     static String accountUrl(AuthenticationFlowContext context) {
-        return KeycloakUriBuilder.fromUri(context.getUriInfo().getBaseUri())
+        return accountUrl(context.getUriInfo().getBaseUri(), context.getRealm().getName());
+    }
+
+    /** The account console's signing-in page of realm, under Keycloak's base URI. */
+    static String accountUrl(java.net.URI base, String realm) {
+        return KeycloakUriBuilder.fromUri(base)
                 .path("realms/{realm}/account/account-security/signing-in")
-                .build(context.getRealm().getName())
+                .build(realm)
                 .toString();
     }
 

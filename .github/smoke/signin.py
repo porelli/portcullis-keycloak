@@ -70,6 +70,12 @@ until, its refresh while live stays within until, and its refresh after
 the logout gets invalid_grant. The realm's enabled required actions are
 exactly the smoke realm's. The
 log has no error naming portcullis and never the reason.
+
+`signin.py totp` is the smoke step "authenticator codes" (contract §8.1
+"Authenticator-app codes"), see totp_main: the CONFIGURE_TOTP override, the
+code after a password, pc_method=totp, a re-authentication without the code,
+the replay refusal; pyotp computes the codes from the manual key, which is
+masked in the Actions log and never printed.
 """
 
 import base64
@@ -980,10 +986,362 @@ def impersonation_main():
     sys.exit(1 if failures else 0)
 
 
+# ── Authenticator codes ──
+
+TOTP_METHODS = ["passkey_device", "passkey_synced", "password", "security_key", "totp", "yubikey_cert"]
+PASSWORD_AND_CODE = {"op": "all", "items": ["password", "totp"]}
+
+
+def totp_config(add_stronger, smoke_template=None):
+    """signin-keycloak.json with password and totp on; smoke on smoke_template (None: unlisted)."""
+    doc = {"version": 1, "methods": sorted(TOTP_METHODS), "add_stronger": add_stronger,
+           "templates": {} if smoke_template is None else {"code": smoke_template},
+           "clients": {} if smoke_template is None else {CLIENT: {"template": "code", "name": "Smoke"}},
+           "authenticators": {}, "mds": {"serial": 1, "next_update": "2026-12-01T00:00:00Z"}}
+    path = os.path.join(HUB_DATA, "signin-keycloak.json")
+    with open(path + ".tmp", "w") as f:
+        json.dump(doc, f)
+    os.chmod(path + ".tmp", 0o644)
+    os.replace(path + ".tmp", path)
+    time.sleep(2)
+
+
+def fresh_code(otp, used):
+    """A code of a 30 s step no earlier code used, with at least 3 s of it left."""
+    while True:
+        now = time.time()
+        step = int(now // 30)
+        if step not in used and now - step * 30 < 27:
+            used.add(step)
+            return otp.at(now)
+        time.sleep(1)
+
+
+def landed_since(before):
+    return landed[-1] if len(landed) > before else None
+
+
+def events_of(token, uid, kind, since_ms):
+    got, _ = http("GET", f"{KC}/admin/realms/{REALM}/events?type={kind}&user={uid}&max=50", token=token)
+    return [e for e in got or [] if e.get("time", 0) >= since_ms]
+
+
+def manual_key(page, what):
+    """The setup page's manual key (masked in the Actions log at once, never printed); "" when not shown."""
+    page.locator("#mode-manual").click()
+    page.wait_for_load_state("domcontentloaded")
+    shown = page.locator("#kc-totp-secret-key")
+    key = shown.inner_text().replace(" ", "").strip() if shown.count() == 1 else ""
+    if key and os.environ.get("GITHUB_ACTIONS") == "true":
+        print(f"::add-mask::{key}", flush=True)
+    check(len(key) >= 32, what + ": the manual key is shown (its length only)")
+    return key
+
+
+def try_another_way(page):
+    """Keycloak's "Try another way" page: the link when shown, else the same POST (tryAnotherWay=on) by hand."""
+    link = page.locator("#try-another-way")
+    with page.expect_navigation(timeout=30000):
+        if link.count() == 1:
+            link.click()
+        else:
+            page.evaluate("""() => { const src = document.querySelector('form[action*="login-actions"]');
+                const f = document.createElement('form'); f.method = 'post'; f.action = src.action;
+                const i = document.createElement('input'); i.type = 'hidden'; i.name = 'tryAnotherWay'; i.value = 'on';
+                f.appendChild(i); document.body.appendChild(f); f.submit(); }""")
+    page.wait_for_load_state("domcontentloaded")
+    return page.locator("body").inner_text()
+
+
+def credentials_of(token, uid):
+    creds, _ = http("GET", f"{KC}/admin/realms/{REALM}/users/{uid}/credentials", token=token)
+    return [c for c in creds or [] if c.get("type") == "otp"]
+
+
+def totp_main():
+    """`signin.py totp`: the smoke step "authenticator codes" (contract §8.1 "Authenticator-app codes").
+
+    The CONFIGURE_TOTP override refuses a password-only session (add_stronger
+    off) before any secret exists; with add_stronger on, kc_action=CONFIGURE_TOTP
+    on the smoke person shows Keycloak's page, the manual key (masked in the
+    Actions log, never printed, no screenshot) gives pyotp's code, the
+    credential is stored and UPDATE_CREDENTIAL carries credential_user_label /
+    credential_id; pc_method=totp on the SSO session shows only the code form
+    and signs in with amr pwd + otp; a forced re-authentication
+    (delete_credential, prompt=login) never offers the code (a code is never
+    the only proof); a template all[password, totp] asks for the code after
+    the password (LOGIN pc_methods password,totp); the same code again is
+    refused (Keycloak's single-use store); the key is never in Keycloak's log.
+    """
+    import pyotp
+    from playwright.sync_api import sync_playwright
+
+    password = secrets.token_urlsafe(18)
+    token = admin_token()
+    uid = create_person(token, password, required=(), username="carol")
+    server = HTTPServer(("127.0.0.1", 18081), Callback)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    used = set()
+    keys = []
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch()
+        ctx = browser.new_context()
+        page = ctx.new_page()
+
+        # A password-only session can't add a code while add_stronger is off: refused before the QR.
+        totp_config(False)
+        before = len(landed)
+        password_sign_in(page, "carol", password)
+        page.wait_for_url("http://localhost:18081/**", timeout=30000)
+        check(landed_since(before) is not None, "totp: carol signs in with a password")
+        page.goto(authorize_url(kc_action="CONFIGURE_TOTP"))
+        page.wait_for_load_state("domcontentloaded")
+        check(page.locator("#portcullis-totp-refused").count() == 1, "totp_cap_refused: the override's refusal page")
+        check(page.locator("#totpSecret").count() == 0 and page.locator("#kc-totp-secret-qr-code").count() == 0,
+              "totp_cap_refused: no QR code, no secret on the page")
+        check(not credentials_of(admin_token(), uid), "totp_cap_refused: nothing stored")
+
+        # add_stronger on: the stock page, the manual key, the first code.
+        totp_config(True)
+        page.goto(authorize_url(kc_action="CONFIGURE_TOTP"))
+        page.wait_for_load_state("domcontentloaded")
+        check(page.locator("#kc-totp-secret-qr-code").count() == 1, "totp_signin: Keycloak's QR code page")
+        key = manual_key(page, "totp_signin")
+        keys.append(key)
+        otp = pyotp.TOTP(key)
+        enrolled = int(time.time() * 1000) - 1000
+        page.fill("#totp", fresh_code(otp, used))
+        page.fill("#userLabel", "Smoke phone")
+        before = len(landed)
+        page.locator("#saveTOTPBtn").click()
+        page.wait_for_url("http://localhost:18081/**", timeout=30000)
+        back = landed_since(before) or ""
+        check("kc_action_status=success" in back, "totp_signin: the action succeeded (kc_action_status=success)")
+        creds = credentials_of(admin_token(), uid)
+        check(len(creds) == 1 and creds[0].get("userLabel") == "Smoke phone", "totp_signin: one otp credential, labelled")
+        cred_id = creds[0]["id"] if creds else ""
+        updates, _ = http("GET", f"{KC}/admin/realms/{REALM}/events?type=UPDATE_CREDENTIAL&user={uid}&max=10", token=admin_token())
+        details = [e.get("details", {}) for e in updates or []]
+        want = {"credential_type": "otp", "credential_user_label": "Smoke phone", "credential_id": cred_id}
+        login = latest_login(admin_token(), uid, enrolled) or {}
+        # L3 / contract: Keycloak sends the LOGIN after the action from the same builder: it carries them too.
+        check(login.get("credential_user_label") == "Smoke phone",
+              "totp_signin: the LOGIN after the action carries the credential's details too (documented; readers use UPDATE_CREDENTIAL)")
+        check(any(all(d.get(k) == v for k, v in want.items()) for d in details),
+              f"totp_signin: UPDATE_CREDENTIAL carries {want}" + ("" if any(all(d.get(k) == v for k, v in want.items()) for d in details)
+                                                                    else f" (got {details})"))
+
+        # totp_cold_choices: a cold sign-in (nobody known yet) never lists the code under "Try another way",
+        # with or without pc_method=totp (group-gate's step-up): it would only step aside.
+        for extra in ({}, {"pc_method": "totp"}):
+            cold = browser.new_context()
+            cpg = cold.new_page()
+            cpg.goto(authorize_url(**extra))
+            cpg.wait_for_load_state("domcontentloaded")
+            listed = try_another_way(cpg)
+            check("Password" in listed and "Authenticator" not in listed,
+                  f"totp_cold_choices: a cold \"Try another way\" lists the password, never the code {extra or ''}"
+                  + ("" if "Password" in listed and "Authenticator" not in listed
+                     else " (listed: " + " | ".join(l.strip() for l in listed.splitlines() if l.strip())[:400] + ")"))
+            cold.close()
+
+        # totp_replace: kc_action=CONFIGURE_TOTP:<id> replaces that app (Keycloak keeps the part after the first colon).
+        since = int(time.time() * 1000) - 1000
+        page.goto(authorize_url(kc_action=f"CONFIGURE_TOTP:{cred_id}"))
+        page.wait_for_load_state("domcontentloaded")
+        check(page.locator("#kc-totp-secret-qr-code").count() == 1, "totp_replace: Keycloak's QR code page")
+        key = manual_key(page, "totp_replace")
+        keys.append(key)
+        otp = pyotp.TOTP(key)
+        page.fill("#totp", fresh_code(otp, used))
+        page.fill("#userLabel", "Smoke phone 2")
+        before = len(landed)
+        page.locator("#saveTOTPBtn").click()
+        page.wait_for_url("http://localhost:18081/**", timeout=30000)
+        check("kc_action_status=success" in (landed_since(before) or ""), "totp_replace: the action succeeded")
+        creds = credentials_of(admin_token(), uid)
+        new_id = creds[0]["id"] if len(creds) == 1 else ""
+        check(len(creds) == 1 and new_id != cred_id and creds[0].get("userLabel") == "Smoke phone 2",
+              f"totp_replace: exactly one otp credential, the new one ({len(creds)})")
+        details = [e.get("details", {}) for e in events_of(admin_token(), uid, "UPDATE_CREDENTIAL", since)]
+        check(any(d.get("pc_replaced") == "Smoke phone" and d.get("credential_id") == new_id
+                  and d.get("credential_user_label") == "Smoke phone 2" for d in details),
+              "totp_replace: UPDATE_CREDENTIAL with pc_replaced = the old label and the new credential_id")
+        cred_id = new_id
+        page.goto(authorize_url(kc_action=f"CONFIGURE_TOTP:{secrets.token_hex(4)}-0000-4000-8000-{secrets.token_hex(6)}"))
+        page.wait_for_load_state("domcontentloaded")
+        check(page.locator("#portcullis-totp-refused").count() == 1 and page.locator("#totpSecret").count() == 0,
+              "totp_replace: an id that isn't theirs is refused before any QR code")
+        check([c["id"] for c in credentials_of(admin_token(), uid)] == [cred_id], "totp_replace: the unknown id changed nothing")
+
+        # pc_method=totp on the SSO session: only the code form, then amr pwd + otp.
+        page.goto(authorize_url(pc_method="totp"))
+        page.wait_for_load_state("domcontentloaded")
+        not_an_error_page(page, "totp_pc_method_only_code")
+        check(page.locator("#otp").count() == 1 and page.locator("#password").count() == 0
+              and page.locator("#authenticateWebAuthnButton").count() == 0 and page.locator("#try-another-way").count() == 0,
+              "totp_pc_method_only_code: only the code form")
+        page.fill("#otp", fresh_code(otp, used))
+        before = len(landed)
+        page.locator("#kc-login").click()
+        page.wait_for_url("http://localhost:18081/**", timeout=30000)
+        code = code_of(landed_since(before) or "")
+        amr = amr_of(code) if code else []
+        check("pwd" in amr and "otp" in amr, f"totp_pc_method_only_code: the step-up's amr has pwd and otp: {amr}")
+
+        # totp_fresh_code_alone: the fresh client opened with pc_method=totp but without prompt=login on the
+        # live SSO session: either a forced primary, or no pc_fresh (a code alone never mints a fresh proof).
+        before = len(landed)
+        page.goto(authorize_url(FRESH_CLIENT, pc_method="totp"))
+        page.wait_for_load_state("domcontentloaded")
+        forced = page.locator("#password").count() == 1
+        if forced:
+            # A forced primary: complete it too, so the flow ends either way.
+            user = page.locator("#username")
+            if user.count() == 1 and user.is_editable():
+                user.fill("carol")
+            page.fill("#password", password)
+            page.locator("#kc-login").click()
+            page.wait_for_load_state("domcontentloaded")
+        # The SSO session already holds a code from the step-up above, so the cookie may sign in without
+        # asking again; when the code form shows, type it. Either way the flow must complete without pc_fresh.
+        if page.locator("#otp").count() == 1:
+            page.fill("#otp", fresh_code(otp, used))
+            with page.expect_navigation(url="http://localhost:18081/**", timeout=30000):
+                page.locator("#kc-login").click()
+        code = code_of(landed_since(before) or "")
+        check(code is not None, "totp_fresh_code_alone: the sign-in completes (an authorization code from smoke-fresh)")
+        claims = id_token_of(code, FRESH_CLIENT) if code else None
+        check(claims is not None and claims.get("sub") is not None, "totp_fresh_code_alone: smoke-fresh returns an ID token")
+        if forced:
+            check(claims is not None and claims.get("pc_fresh") == "totp",
+                  f"totp_fresh_code_alone: a forced primary then the code gives pc_fresh=totp (got {(claims or {}).get('pc_fresh')!r})")
+        else:
+            check(claims is not None and "pc_fresh" not in claims,
+                  f"totp_fresh_code_alone: a code alone gives no pc_fresh (got {(claims or {}).get('pc_fresh')!r})")
+
+        # The fresh auth the Hub's popup asks for under a {totp} fresh set (prompt=login, max_age=0,
+        # pc_method=totp): the password first, then the code; pc_fresh=totp, amr pwd + otp.
+        page.goto(authorize_url(FRESH_CLIENT, prompt="login", max_age="0", pc_method="totp"))
+        page.wait_for_load_state("domcontentloaded")
+        not_an_error_page(page, "totp_fresh")
+        first = page.locator("#password").count() == 1 and page.locator("#otp").count() == 0
+        check(first, "totp_fresh: the password first (a code is never the only proof)")
+        if first:
+            user = page.locator("#username")
+            if user.count() == 1 and user.is_editable():
+                user.fill("carol")
+            page.fill("#password", password)
+            page.locator("#kc-login").click()
+            page.wait_for_load_state("domcontentloaded")
+        check(page.locator("#otp").count() == 1, "totp_fresh: then the code")
+        before = len(landed)
+        if page.locator("#otp").count() == 1:
+            page.fill("#otp", fresh_code(otp, used))
+            page.locator("#kc-login").click()
+            page.wait_for_load_state("domcontentloaded")
+            time.sleep(1)
+        code = code_of(landed_since(before) or "")
+        claims = id_token_of(code, FRESH_CLIENT) if code else {}
+        check(first and claims.get("pc_fresh") == "totp", f"totp_fresh: pc_fresh=totp (got {claims.get('pc_fresh')!r})")
+        # smoke-fresh has no amr mapper (like the Hub's client): the session's amr through smoke.
+        before = len(landed)
+        page.goto(authorize_url())
+        page.wait_for_url("http://localhost:18081/**", timeout=30000)
+        code = code_of(landed_since(before) or "")
+        amr = amr_of(code) if code else []
+        check("pwd" in amr and "otp" in amr, f"totp_fresh: the session's amr has pwd and otp: {amr}")
+
+        # totp_reauth: a forced re-authentication (delete_credential's, prompt=login) never takes a code alone,
+        # even when it asks for the code (pc_method=totp): the password first. Without the
+        # "never the only proof" check this shows the code form at once (checked with it patched out).
+        time.sleep(2)  # the LOGIN above is older than since
+        since = int(time.time() * 1000)
+        before = len(landed)
+        page.goto(authorize_url(prompt="login", pc_method="totp", kc_action=f"delete_credential:{cred_id}"))
+        page.wait_for_load_state("domcontentloaded")
+        check(page.locator("#otp").count() == 0 and page.locator("#password").count() == 1,
+              "totp_reauth: the password first, never the code form (pc_method=totp asked)")
+        other = page.get_by_text("Try Another Way", exact=False)
+        if other.count() >= 1:
+            other.first.click()
+            page.wait_for_load_state("domcontentloaded")
+        check("Authenticator" not in page.locator("body").inner_text(), "totp_reauth: \"Try another way\" never offers the code")
+        check(landed_since(before) is None, "totp_reauth: nothing completed without the password")
+        tok = admin_token()
+        sent = [e["type"] for k in ("LOGIN", "UPDATE_CREDENTIAL", "REMOVE_CREDENTIAL") for e in events_of(tok, uid, k, since)]
+        check(not sent, f"totp_reauth: no LOGIN / credential event since ({sent})")
+        check([c["id"] for c in credentials_of(tok, uid)] == [cred_id], "totp_reauth: nothing removed")
+        ctx.close()
+
+        # all[password, totp]: the password, then the code (portcullis-template's step).
+        totp_config(False, PASSWORD_AND_CODE)
+        two = browser.new_context()
+        pg = two.new_page()
+        password_sign_in(pg, "carol", password)
+        pg.wait_for_load_state("domcontentloaded")
+        check(pg.locator("#otp").count() == 1, "totp_signin: the template asks for the code after the password")
+        # After the password, "Try another way" may list the code (the only way left).
+        listed = try_another_way(pg)
+        check("Authenticator app" in listed, "totp_choices_after_password: \"Try another way\" lists the code after the password")
+        if pg.locator("#otp").count() == 0:
+            with pg.expect_navigation(timeout=30000):
+                pg.get_by_text("Authenticator app", exact=False).first.click()
+            pg.wait_for_load_state("domcontentloaded")
+        check(pg.locator("#otp").count() == 1, "totp_choices_after_password: choosing it shows the code form")
+        last = fresh_code(otp, used)
+        pg.fill("#otp", last)
+        before = len(landed)
+        since = int(time.time() * 1000) - 1000
+        pg.locator("#kc-login").click()
+        pg.wait_for_url("http://localhost:18081/**", timeout=30000)
+        code = code_of(landed_since(before) or "")
+        amr = amr_of(code) if code else []
+        check("pwd" in amr and "otp" in amr, f"totp_signin: password then code, amr has pwd and otp: {amr}")
+        d = latest_login(admin_token(), uid, since) or {}
+        check(d.get("pc_methods") == "password,totp", f"totp_signin: the LOGIN's pc_methods is password,totp (got {d.get('pc_methods')!r})")
+        two.close()
+
+        # The same code again, still within its window: refused.
+        three = browser.new_context()
+        pg = three.new_page()
+        password_sign_in(pg, "carol", password)
+        pg.wait_for_load_state("domcontentloaded")
+        pg.fill("#otp", last)
+        before = len(landed)
+        since = int(time.time() * 1000) - 1000
+        pg.locator("#kc-login").click()
+        pg.wait_for_load_state("domcontentloaded")
+        time.sleep(1)
+        check(landed_since(before) is None and pg.locator("#otp").count() == 1, "totp_replay_refused: the same code is refused")
+        errors = [e for e in events_of(admin_token(), uid, "LOGIN_ERROR", since)
+                  if e.get("error") == "invalid_user_credentials" and e.get("details", {}).get("pc_method") == "totp"]
+        check(bool(errors), "totp_replay_refused: a LOGIN_ERROR invalid_user_credentials with pc_method=totp")
+        # The positive control: the next code in the same form signs in (the refusal was the single-use store).
+        pg.fill("#otp", fresh_code(otp, used))
+        pg.locator("#kc-login").click()
+        pg.wait_for_url("http://localhost:18081/**", timeout=30000)
+        check(landed_since(before) is not None, "totp_replay_refused: a new code then signs in")
+        three.close()
+        browser.close()
+
+    lines = log_lines()
+    check(len(keys) == 2 and all(keys) and not [l for l in lines for k in keys if k in l or k.lower() in l],
+          "totp: the keys are never in Keycloak's log")
+    check(not [l for l in lines if "otpauth:" in l], "totp: no otpauth: URI in Keycloak's log")
+    bad = [l for l in lines if "portcullis" in l.lower() and re.search(r"\bERROR\b|Exception", l)]
+    check(not bad, "totp: no error naming portcullis in Keycloak's log" + "".join("\n    " + l for l in bad[:10]))
+    print(f"{len(failures)} failure(s)")
+    sys.exit(1 if failures else 0)
+
+
 if __name__ == "__main__":
     if sys.argv[1:] == ["x509"]:
         x509_main()
     elif sys.argv[1:] == ["impersonation"]:
         impersonation_main()
+    elif sys.argv[1:] == ["totp"]:
+        totp_main()
     else:
         main()
