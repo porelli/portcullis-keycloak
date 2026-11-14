@@ -219,6 +219,35 @@ class TemplateAuthenticatorTest {
         assertEquals("password", none.clientNotes.get(FreshMapper.NOTE));
     }
 
+    /**
+     * Final review H1: the fresh-auth client opened with pc_method=totp but no
+     * prompt=login: auth-cookie reuses the SSO session (its password counts for
+     * the step), the template asks for the code, only the code runs here: no
+     * pc_fresh, the code alone never mints a fresh proof.
+     */
+    @Test
+    void codeAloneNeverGivesPcFresh() {
+        SigninConfig cfg = Configs.of(Configs.WITH_TOTP, false, "", "");
+        Flow f = new Flow();
+        f.clientId = "portcullis-fresh-auth";
+        f.user = f.person("u-alice", "alice").otp("otp-1", "phone").model;
+        f.clientNotes.put(PcMethod.CLIENT_NOTE, "totp");
+        f.authNotes.put(CookieAuthenticator.SSO_NOTE, "true");
+        f.completed("pwd"); // carried over from the SSO session by auth-cookie, no password note
+        check(cfg, false).authenticate(f.context);
+        reset(f);
+        assertEquals("totp", f.authNotes.get(PcMethod.STEP_NOTE), "the step asks for the code");
+        f.completed("pwd", "otp");
+        f.authNotes.put(OtpAuthenticator.METHOD_NOTE, "totp");
+        check(cfg, false).authenticate(f.context);
+        assertEquals(FlowStatus.SUCCESS, f.status);
+        assertEquals("none", f.clientNotes.get(FreshMapper.NOTE), "a code alone: no fresh method");
+        assertEquals("none", TemplateAuthenticator.freshMethod(f.authSession, cfg));
+        // With the password typed in this authentication: totp.
+        f.authNotes.put(PasswordForm.METHOD_NOTE, "password");
+        assertEquals("totp", TemplateAuthenticator.freshMethod(f.authSession, cfg));
+    }
+
     @Test
     void freshOrderTotpAbovePassword() {
         SigninConfig cfg = Configs.of(Configs.WITH_TOTP, false, "", "");

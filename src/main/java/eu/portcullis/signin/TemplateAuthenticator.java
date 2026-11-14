@@ -390,14 +390,23 @@ public class TemplateAuthenticator implements Authenticator {
      * while on: {@code yubikey_cert > security_key > passkey_device >
      * browser_cert > passkey_synced > totp > password}, the method table's
      * order),
-     * else {@code none}.
+     * else {@code none}. Only this authentication's own notes count, never an
+     * SSO session's earlier methods; and a code counts only together with a
+     * primary method that also ran in this authentication: a code alone (the
+     * SSO session supplying the primary, e.g. the fresh-auth client opened
+     * with {@code pc_method=totp} but without {@code prompt=login}) gives
+     * {@code none}, so it never mints a fresh proof.
      */
     static String freshMethod(AuthenticationSessionModel a, SigninConfig cfg) {
+        Set<String> ran = ranMethods(a, cfg);
         String best = NONE;
-        for (String m : ranMethods(a, cfg)) {
+        for (String m : ran) {
             if (NONE.equals(best) || Methods.rank(m) > Methods.rank(best)) {
                 best = m;
             }
+        }
+        if (OtpAuthenticator.TOTP.equals(best) && ran.size() == 1) {
+            return NONE;
         }
         return best;
     }

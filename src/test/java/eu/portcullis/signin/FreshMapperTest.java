@@ -168,13 +168,14 @@ class FreshMapperTest {
                 .getOtherClaims().containsKey(FreshMapper.CLAIM));
     }
 
-    /** A code sign-in gives pc_fresh=totp while totp is on; a password then a code: totp (stronger). */
+    /** A password then a code gives pc_fresh=totp (stronger) while totp is on; a code alone gives none. */
     @Test
     void codeGivesTotp() {
         SigninConfig cfg = Configs.of(Configs.WITH_TOTP, false, "", "");
         Flow f = new Flow();
         f.authNotes.put(OtpAuthenticator.METHOD_NOTE, "totp");
-        assertEquals("totp", issue(f, cfg, Map.of(), Map.of()).getOtherClaims().get(FreshMapper.CLAIM));
+        assertFalse(issue(f, cfg, Map.of(), Map.of()).getOtherClaims().containsKey(FreshMapper.CLAIM),
+                "a code alone (no primary method in this authentication) never gives pc_fresh");
         Flow both = new Flow();
         both.authNotes.put(PasswordForm.METHOD_NOTE, "password");
         both.authNotes.put(OtpAuthenticator.METHOD_NOTE, "totp");

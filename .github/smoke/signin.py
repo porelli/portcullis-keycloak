@@ -1190,6 +1190,22 @@ def totp_main():
         amr = amr_of(code) if code else []
         check("pwd" in amr and "otp" in amr, f"totp_pc_method_only_code: the step-up's amr has pwd and otp: {amr}")
 
+        # totp_fresh_code_alone: the fresh client opened with pc_method=totp but without prompt=login on the
+        # live SSO session: either a forced primary, or no pc_fresh (a code alone never mints a fresh proof).
+        before = len(landed)
+        page.goto(authorize_url(FRESH_CLIENT, pc_method="totp"))
+        page.wait_for_load_state("domcontentloaded")
+        forced = page.locator("#password").count() == 1
+        if page.locator("#otp").count() == 1:
+            page.fill("#otp", fresh_code(otp, used))
+            page.locator("#kc-login").click()
+            page.wait_for_load_state("domcontentloaded")
+            time.sleep(1)
+        code = code_of(landed_since(before) or "")
+        claims = id_token_of(code, FRESH_CLIENT) if code else {}
+        check(forced or "pc_fresh" not in claims,
+              f"totp_fresh_code_alone: no pc_fresh from a code alone (forced primary {forced}, got {claims.get('pc_fresh')!r})")
+
         # The fresh auth the Hub's popup asks for under a {totp} fresh set (prompt=login, max_age=0,
         # pc_method=totp): the password first, then the code; pc_fresh=totp, amr pwd + otp.
         page.goto(authorize_url(FRESH_CLIENT, prompt="login", max_age="0", pc_method="totp"))
