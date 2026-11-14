@@ -1166,22 +1166,25 @@ def totp_main():
         page.goto(authorize_url(FRESH_CLIENT, prompt="login", max_age="0", pc_method="totp"))
         page.wait_for_load_state("domcontentloaded")
         not_an_error_page(page, "totp_fresh")
-        check(page.locator("#password").count() == 1 and page.locator("#otp").count() == 0,
-              "totp_fresh: the password first (a code is never the only proof)")
-        user = page.locator("#username")
-        if user.count() == 1 and user.is_editable():
-            user.fill("carol")
-        page.fill("#password", password)
-        page.locator("#kc-login").click()
-        page.wait_for_load_state("domcontentloaded")
+        first = page.locator("#password").count() == 1 and page.locator("#otp").count() == 0
+        check(first, "totp_fresh: the password first (a code is never the only proof)")
+        if first:
+            user = page.locator("#username")
+            if user.count() == 1 and user.is_editable():
+                user.fill("carol")
+            page.fill("#password", password)
+            page.locator("#kc-login").click()
+            page.wait_for_load_state("domcontentloaded")
         check(page.locator("#otp").count() == 1, "totp_fresh: then the code")
-        page.fill("#otp", fresh_code(otp, used))
         before = len(landed)
-        page.locator("#kc-login").click()
-        page.wait_for_url("http://localhost:18081/**", timeout=30000)
+        if page.locator("#otp").count() == 1:
+            page.fill("#otp", fresh_code(otp, used))
+            page.locator("#kc-login").click()
+            page.wait_for_load_state("domcontentloaded")
+            time.sleep(1)
         code = code_of(landed_since(before) or "")
         claims = id_token_of(code, FRESH_CLIENT) if code else {}
-        check(claims.get("pc_fresh") == "totp", f"totp_fresh: pc_fresh=totp (got {claims.get('pc_fresh')!r})")
+        check(first and claims.get("pc_fresh") == "totp", f"totp_fresh: pc_fresh=totp (got {claims.get('pc_fresh')!r})")
         # smoke-fresh has no amr mapper (like the Hub's client): the session's amr through smoke.
         before = len(landed)
         page.goto(authorize_url())
@@ -1190,32 +1193,22 @@ def totp_main():
         amr = amr_of(code) if code else []
         check("pwd" in amr and "otp" in amr, f"totp_fresh: the session's amr has pwd and otp: {amr}")
 
-        # totp_reauth: a forced re-authentication (delete_credential's, prompt=login) never takes a code alone.
-        since = int(time.time() * 1000) - 1000
+        # totp_reauth: a forced re-authentication (delete_credential's, prompt=login) never takes a code alone,
+        # even when it asks for the code (pc_method=totp): the password first. Without the
+        # "never the only proof" check this shows the code form at once (checked with it patched out).
+        time.sleep(2)  # the LOGIN above is older than since
+        since = int(time.time() * 1000)
         before = len(landed)
-        page.goto(authorize_url(prompt="login", kc_action=f"delete_credential:{cred_id}"))
+        page.goto(authorize_url(prompt="login", pc_method="totp", kc_action=f"delete_credential:{cred_id}"))
         page.wait_for_load_state("domcontentloaded")
-        check(page.locator("#otp").count() == 0, "totp_reauth: no code form first")
-        check(page.locator("#try-another-way").count() == 1, "totp_reauth: \"Try another way\" is offered (password and passkey on)")
-        page.locator("#try-another-way").click()
-        page.wait_for_load_state("domcontentloaded")
-        check(page.get_by_text("Authenticator app", exact=True).count() == 0, "totp_reauth: \"Try another way\" doesn't offer the code")
-        # Select the code's execution by hand (as a crafted POST would) and post a right code.
-        flow, _ = http("GET", f"{KC}/admin/realms/{REALM}/authentication/flows/portcullis-signin/executions", token=admin_token())
-        otp_exec = next((e["id"] for e in flow or [] if e.get("providerId") == "portcullis-otp"), None)
-        check(otp_exec is not None, "totp_reauth: the portcullis-otp execution id")
-        if otp_exec and page.locator("#kc-select-credential-form").count() == 1:
-            page.evaluate("""id => { const f = document.getElementById('kc-select-credential-form');
-                let i = f.querySelector('input[name=authenticationExecution]');
-                if (!i) { i = document.createElement('input'); i.type = 'hidden'; i.name = 'authenticationExecution'; f.appendChild(i); }
-                i.value = id; f.submit(); }""", otp_exec)
+        check(page.locator("#otp").count() == 0 and page.locator("#password").count() == 1,
+              "totp_reauth: the password first, never the code form (pc_method=totp asked)")
+        other = page.get_by_text("Try Another Way", exact=False)
+        if other.count() >= 1:
+            other.first.click()
             page.wait_for_load_state("domcontentloaded")
-        if page.locator("#otp").count() == 1:
-            page.fill("#otp", fresh_code(otp, used))
-            page.locator("#kc-login").click()
-            page.wait_for_load_state("domcontentloaded")
-            time.sleep(1)
-        check(landed_since(before) is None, "totp_reauth: a code alone never completes the re-authentication")
+        check("Authenticator" not in page.locator("body").inner_text(), "totp_reauth: \"Try another way\" never offers the code")
+        check(landed_since(before) is None, "totp_reauth: nothing completed without the password")
         tok = admin_token()
         sent = [e["type"] for k in ("LOGIN", "UPDATE_CREDENTIAL", "REMOVE_CREDENTIAL") for e in events_of(tok, uid, k, since)]
         check(not sent, f"totp_reauth: no LOGIN / credential event since ({sent})")

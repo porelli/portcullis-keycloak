@@ -37,7 +37,7 @@ umask 022
 HUB_DATA=$(mktemp -d)
 chmod 755 "$HUB_DATA"
 KC_PORT=${SMOKE_KC_PORT:-18080} # another port on a shared host
-export HUB_DATA KC_CONTAINER=kc-signin-smoke KC_URL=http://localhost:$KC_PORT
+export HUB_DATA KC_CONTAINER=${SMOKE_KC_CONTAINER:-kc-signin-smoke} KC_URL=http://localhost:$KC_PORT
 KC_BOOTSTRAP_ADMIN_PASSWORD=$(openssl rand -hex 24)
 export KC_BOOTSTRAP_ADMIN_PASSWORD KC_BOOTSTRAP_ADMIN_USERNAME=smoke
 PKI=""
