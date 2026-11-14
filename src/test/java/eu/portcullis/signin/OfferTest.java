@@ -146,6 +146,59 @@ class OfferTest {
         assertFalse(offeredWithOtp(admin, on).contains("portcullis-otp"), "admin");
     }
 
+    /**
+     * Keycloak's "Try another way" page rebuilds its list from the flow's
+     * unprocessed executions, not from this filter: while the code can't be
+     * used, portcullis-otp's execution is marked SKIPPED, so a cold page never
+     * lists it; once a primary method is done (after the template's reset) it
+     * isn't marked, and the page can list it.
+     */
+    @Test
+    void coldTryAnotherWayNeverListsTheCode() {
+        SigninConfig on = Configs.of(Configs.WITH_TOTP, false, "", "");
+        AuthenticationExecutionModel otpExec = new AuthenticationExecutionModel();
+        otpExec.setId("exec-otp-current");
+        otpExec.setAuthenticator(OtpAuthenticatorFactory.PROVIDER_ID);
+        AuthenticationExecutionModel sub = new AuthenticationExecutionModel();
+        sub.setId("exec-sub");
+        sub.setAuthenticatorFlow(true);
+        sub.setFlowId("flow-signin");
+
+        // Cold: nobody known (pc_method=totp asked, as group-gate's step-up does).
+        Flow cold = new Flow();
+        cold.flows.put("flow-top", List.of(sub));
+        cold.flows.put("flow-signin", List.of(otpExec));
+        cold.clientNotes.put(PcMethod.CLIENT_NOTE, "totp");
+        offeredWithOtp(cold, on);
+        assertEquals(org.keycloak.sessions.CommonClientSessionModel.ExecutionStatus.SKIPPED, cold.executionStatus.get("exec-otp-current"),
+                "hidden from the stock list");
+
+        // Known with a code, but no primary yet: hidden too.
+        Flow known = new Flow();
+        known.flows.put("flow-top", List.of(sub));
+        known.flows.put("flow-signin", List.of(otpExec));
+        known.user = known.person("u-alice", "alice").otp("otp-1", "phone").model;
+        offeredWithOtp(known, on);
+        assertEquals(org.keycloak.sessions.CommonClientSessionModel.ExecutionStatus.SKIPPED, known.executionStatus.get("exec-otp-current"));
+
+        // After a password: not marked, the page may list it.
+        Flow after = new Flow();
+        after.flows.put("flow-top", List.of(sub));
+        after.flows.put("flow-signin", List.of(otpExec));
+        after.user = after.person("u-alice", "alice").otp("otp-1", "phone").model;
+        after.completed("pwd");
+        offeredWithOtp(after, on);
+        assertFalse(after.executionStatus.containsKey("exec-otp-current"), "usable: never marked");
+
+        // An execution that already ran keeps its own status.
+        Flow ran = new Flow();
+        ran.flows.put("flow-top", List.of(sub));
+        ran.flows.put("flow-signin", List.of(otpExec));
+        ran.executionStatus.put("exec-otp-current", org.keycloak.sessions.CommonClientSessionModel.ExecutionStatus.ATTEMPTED);
+        offeredWithOtp(ran, on);
+        assertEquals(org.keycloak.sessions.CommonClientSessionModel.ExecutionStatus.ATTEMPTED, ran.executionStatus.get("exec-otp-current"));
+    }
+
     private static List<String> offeredWithOtp(Flow f, SigninConfig cfg) {
         f.selections = new ArrayList<>(List.of(option(f, PasskeyAuthenticatorFactory.PROVIDER_ID),
                 option(f, PasswordFormFactory.PROVIDER_ID), option(f, OtpAuthenticatorFactory.PROVIDER_ID)));

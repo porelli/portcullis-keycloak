@@ -1038,6 +1038,21 @@ def manual_key(page, what):
     return key
 
 
+def try_another_way(page):
+    """Keycloak's "Try another way" page: the link when shown, else the same POST (tryAnotherWay=on) by hand."""
+    link = page.locator("#try-another-way")
+    with page.expect_navigation(timeout=30000):
+        if link.count() == 1:
+            link.click()
+        else:
+            page.evaluate("""() => { const src = document.querySelector('form[action*="login-actions"]');
+                const f = document.createElement('form'); f.method = 'post'; f.action = src.action;
+                const i = document.createElement('input'); i.type = 'hidden'; i.name = 'tryAnotherWay'; i.value = 'on';
+                f.appendChild(i); document.body.appendChild(f); f.submit(); }""")
+    page.wait_for_load_state("domcontentloaded")
+    return page.locator("body").inner_text()
+
+
 def credentials_of(token, uid):
     creds, _ = http("GET", f"{KC}/admin/realms/{REALM}/users/{uid}/credentials", token=token)
     return [c for c in creds or [] if c.get("type") == "otp"]
@@ -1116,6 +1131,20 @@ def totp_main():
         check(any(all(d.get(k) == v for k, v in want.items()) for d in details),
               f"totp_signin: UPDATE_CREDENTIAL carries {want}" + ("" if any(all(d.get(k) == v for k, v in want.items()) for d in details)
                                                                     else f" (got {details})"))
+
+        # totp_cold_choices: a cold sign-in (nobody known yet) never lists the code under "Try another way",
+        # with or without pc_method=totp (group-gate's step-up): it would only step aside.
+        for extra in ({}, {"pc_method": "totp"}):
+            cold = browser.new_context()
+            cpg = cold.new_page()
+            cpg.goto(authorize_url(**extra))
+            cpg.wait_for_load_state("domcontentloaded")
+            listed = try_another_way(cpg)
+            check("Password" in listed and "Authenticator" not in listed,
+                  f"totp_cold_choices: a cold \"Try another way\" lists the password, never the code {extra or ''}"
+                  + ("" if "Password" in listed and "Authenticator" not in listed
+                     else " (listed: " + " | ".join(l.strip() for l in listed.splitlines() if l.strip())[:400] + ")"))
+            cold.close()
 
         # totp_replace: kc_action=CONFIGURE_TOTP:<id> replaces that app (Keycloak keeps the part after the first colon).
         since = int(time.time() * 1000) - 1000
@@ -1222,6 +1251,14 @@ def totp_main():
         password_sign_in(pg, "carol", password)
         pg.wait_for_load_state("domcontentloaded")
         check(pg.locator("#otp").count() == 1, "totp_signin: the template asks for the code after the password")
+        # After the password, "Try another way" may list the code (the only way left).
+        listed = try_another_way(pg)
+        check("Authenticator app" in listed, "totp_choices_after_password: \"Try another way\" lists the code after the password")
+        if pg.locator("#otp").count() == 0:
+            with pg.expect_navigation(timeout=30000):
+                pg.get_by_text("Authenticator app", exact=False).first.click()
+            pg.wait_for_load_state("domcontentloaded")
+        check(pg.locator("#otp").count() == 1, "totp_choices_after_password: choosing it shows the code form")
         last = fresh_code(otp, used)
         pg.fill("#otp", last)
         before = len(landed)

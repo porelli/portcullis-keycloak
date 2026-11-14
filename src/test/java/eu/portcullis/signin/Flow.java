@@ -55,6 +55,8 @@ final class Flow {
     static final URI BASE = URI.create("https://auth.example.com/");
 
     final Map<String, String> authNotes = new HashMap<>();
+    /** The authentication session's execution statuses (Keycloak's processed executions). */
+    final Map<String, org.keycloak.sessions.CommonClientSessionModel.ExecutionStatus> executionStatus = new HashMap<>();
     final Map<String, String> clientNotes = new HashMap<>();
     final Map<String, String> userSessionNotes = new HashMap<>();
     final Map<String, Object> formAttributes = new LinkedHashMap<>();
@@ -130,6 +132,13 @@ final class Flow {
         ClientModel client = Fake.named("client").on("getClientId", a -> clientId).as(ClientModel.class);
         authSession = Fake.named("authSession")
                 .on("getAuthNote", a -> authNotes.get((String) a[0]))
+                .on("getExecutionStatus", a -> executionStatus)
+                .on("setExecutionStatus", a -> executionStatus.put((String) a[0],
+                        (org.keycloak.sessions.CommonClientSessionModel.ExecutionStatus) a[1]))
+                .on("clearExecutionStatus", a -> {
+                    executionStatus.clear();
+                    return null;
+                })
                 .on("setAuthNote", a -> authNotes.put((String) a[0], (String) a[1]))
                 .on("removeAuthNote", a -> authNotes.remove((String) a[0]))
                 .on("getClientNote", a -> clientNotes.get((String) a[0]))

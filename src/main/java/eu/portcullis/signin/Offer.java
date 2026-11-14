@@ -30,16 +30,19 @@ final class Offer {
     private Offer() {}
 
     static void usableOnly(AuthenticationFlowContext context, SigninConfig cfg) {
+        Optional<String> requested = PcMethod.effective(context, cfg);
+        UserModel known = context.getUser();
+        boolean primary = OtpAuthenticator.primaryDone(context, cfg);
+        if (!codeUsable(requested, known, primary, cfg)) {
+            hideCode(context);
+        }
         List<AuthenticationSelectionOption> options = context.getAuthenticationSelections();
         if (options == null || options.isEmpty()) {
             return;
         }
-        Optional<String> requested = PcMethod.effective(context, cfg);
-        UserModel known = context.getUser();
         RealmModel realm = context.getRealm();
         X509Authenticator x509 = new X509Authenticator(false, () -> cfg);
         Predicate<AuthenticatorConfigModel> presented = c -> x509.presentsOwnLeaf(context, c);
-        boolean primary = OtpAuthenticator.primaryDone(context, cfg);
         context.setAuthenticationSelections(options.stream()
                 .filter(o -> usable(realm, o.getAuthenticationExecution(), requested, known, primary, cfg, presented))
                 .toList());
@@ -59,13 +62,56 @@ final class Offer {
             return m != null && cfg.on(m) && PcMethod.allows(requested, m) && presented.test(c);
         }
         if (OtpAuthenticatorFactory.PROVIDER_ID.equals(authenticator)) {
-            return cfg.on(OtpAuthenticator.TOTP) && PcMethod.allows(requested, OtpAuthenticator.TOTP) && known != null
-                    && primary && OtpAuthenticator.usable(known, cfg);
+            return codeUsable(requested, known, primary, cfg);
         }
         if (PasskeyAuthenticatorFactory.PROVIDER_ID.equals(authenticator)) {
             return Methods.PASSKEY_KINDS.stream().anyMatch(k -> cfg.on(k) && PcMethod.allows(requested, k));
         }
         return true;
+    }
+
+    /** Whether the code may be offered: totp on and allowed, the person known, may use one, has one, a primary done. */
+    static boolean codeUsable(Optional<String> requested, UserModel known, boolean primary, SigninConfig cfg) {
+        return cfg.on(OtpAuthenticator.TOTP) && PcMethod.allows(requested, OtpAuthenticator.TOTP) && known != null
+                && primary && OtpAuthenticator.usable(known, cfg);
+    }
+
+    /**
+     * Keycloak's "Try another way" page doesn't use this filter: it rebuilds
+     * its list with the stock {@code AuthenticationSelectionResolver}, which
+     * lists every execution of the flow not yet processed. So while the code
+     * can't be used, each {@code portcullis-otp} execution of this flow not
+     * run yet is marked {@code SKIPPED} in the authentication session: the page
+     * never lists it, and the flow passes it by (it would step aside anyway).
+     * A {@code portcullis-template} step resets the flow, which clears the
+     * statuses, so the code is offered again once a primary method is done.
+     */
+    static void hideCode(AuthenticationFlowContext context) {
+        try {
+            org.keycloak.sessions.AuthenticationSessionModel a = context.getAuthenticationSession();
+            RealmModel realm = context.getRealm();
+            if (a == null || realm == null || context.getTopLevelFlow() == null) {
+                return;
+            }
+            java.util.Deque<String> flows = new java.util.ArrayDeque<>(List.of(context.getTopLevelFlow().getId()));
+            java.util.Set<String> seen = new java.util.HashSet<>();
+            while (!flows.isEmpty()) {
+                String flow = flows.pop();
+                if (!seen.add(flow)) {
+                    continue;
+                }
+                for (AuthenticationExecutionModel e : realm.getAuthenticationExecutionsStream(flow).toList()) {
+                    if (e.isAuthenticatorFlow() && e.getFlowId() != null) {
+                        flows.add(e.getFlowId());
+                    } else if (OtpAuthenticatorFactory.PROVIDER_ID.equals(e.getAuthenticator())
+                            && !a.getExecutionStatus().containsKey(e.getId())) {
+                        a.setExecutionStatus(e.getId(), org.keycloak.sessions.CommonClientSessionModel.ExecutionStatus.SKIPPED);
+                    }
+                }
+            }
+        } catch (RuntimeException e) {
+            // the page may then list it; selecting it still steps aside (OtpAuthenticator.steps)
+        }
     }
 
     private static AuthenticatorConfigModel config(RealmModel realm, AuthenticationExecutionModel e) {
