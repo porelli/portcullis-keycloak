@@ -138,7 +138,9 @@ final class LetThrough implements RequiredActionProvider {
      * <li>every other request (an extra-domain callback, another client's
      * own {@code /oauth2/callback}, a native-OIDC app): the {@code
      * redirect_uri}'s host, which Keycloak validated against the client;
-     * the state is never read.</li>
+     * the state is never read;</li>
+     * <li>client {@link #FORWARD_AUTH_CLIENT} without a usable domain: null
+     * (fails closed to "your app").</li>
      * </ul>
      * Only a plain DNS name of at most 253 characters is shown: no port, no
      * IP literal, nothing else.
@@ -149,8 +151,15 @@ final class LetThrough implements RequiredActionProvider {
             return null;
         }
         String h = r.getHost().toLowerCase(Locale.ROOT);
-        if (FORWARD_AUTH_CLIENT.equals(clientId) && domain != null && h.equals("auth." + domain)) {
-            return publishedApp(state, cfg, domain);
+        if (FORWARD_AUTH_CLIENT.equals(clientId)) {
+            if (domain == null) {
+                // No usable PORTCULLIS_PORTAL_URL: the main callback can't be told
+                // from an extra-domain one, so the forward-auth page names nothing.
+                return null;
+            }
+            if (h.equals("auth." + domain)) {
+                return publishedApp(state, cfg, domain);
+            }
         }
         return safe(h);
     }
@@ -168,7 +177,8 @@ final class LetThrough implements RequiredActionProvider {
             return null;
         }
         String ah = safe(app.getHost().toLowerCase(Locale.ROOT));
-        if (ah == null || !(ah.equals(domain) || ah.endsWith("." + domain)) || !cfg.appHost(ah)) {
+        if (ah == null || !(ah.equals(domain) || ah.endsWith("." + domain)) || ah.equals("auth." + domain)
+                || !cfg.appHost(ah)) {
             return null;
         }
         return ah;

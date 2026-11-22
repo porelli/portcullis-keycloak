@@ -213,6 +213,10 @@ class LetThroughTest {
         assertNull(host(FA, CB, "n:https%3A%2F%2F%zz"));
         // A published host with a port or user info: the host only, still checked.
         assertEquals("cloud." + D, host(FA, CB, "n:https://x@cloud." + D + ":8443/"));
+        // auth.<d> itself is never named, even if it were published.
+        SigninConfig withAuth = Configs.of(Configs.DEFAULT_METHODS, false, "", "", "\"auth." + D + "\", \"cloud." + D + "\"");
+        assertNull(LetThrough.host(FA, CB, "n:https://auth." + D + "/oauth2/auth", withAuth, D));
+        assertEquals("cloud." + D, LetThrough.host(FA, CB, "n:https://cloud." + D + "/", withAuth, D));
         // DENY_ALL publishes nothing.
         assertNull(LetThrough.host(FA, CB, "n:https://cloud." + D + "/", SigninConfig.DENY_ALL, D));
     }
@@ -232,8 +236,11 @@ class LetThroughTest {
         assertEquals("grafana." + D, host("grafana", "https://grafana." + D + "/oauth2/callback", "n:https://hub." + D + "/"));
         // The forward-auth client on a callback that isn't exactly auth.<d>.
         assertEquals("x.auth." + D, host(FA, "https://x.auth." + D + "/oauth2/callback", state));
-        // No domain configured: the state is never read.
-        assertEquals("auth." + D, LetThrough.host(FA, CB, state, HOSTS, null));
+        // No usable domain: the forward-auth page names nothing (never auth.<d>), the state is never read;
+        // another client still shows its own validated host.
+        assertNull(LetThrough.host(FA, CB, state, HOSTS, null));
+        assertNull(LetThrough.host(FA, "https://example.co.uk/oauth2/callback", state, HOSTS, null));
+        assertEquals("cloud.example.com", LetThrough.host("nextcloud", "https://cloud.example.com/cb", state, HOSTS, null));
     }
 
     @Test
@@ -244,6 +251,9 @@ class LetThroughTest {
         assertNull(LetThrough.domain(Map.of("PORTCULLIS_PORTAL_URL", "ftp://" + D + "/")::get));
         assertNull(LetThrough.domain(Map.of("PORTCULLIS_PORTAL_URL", "https://u@" + D + "/")::get));
         assertNull(LetThrough.domain(Map.of("PORTCULLIS_PORTAL_URL", "not a url")::get));
+        assertNull(LetThrough.domain(Map.of("PORTCULLIS_PORTAL_URL", "https://" + D + "./")::get), "a trailing dot");
+        assertNull(LetThrough.domain(Map.of("PORTCULLIS_PORTAL_URL", "HTTPS://" + D + "/")::get), "an upper-case scheme");
+        assertNull(LetThrough.domain(Map.of("PORTCULLIS_PORTAL_URL", "https://user:pw@" + D + "/")::get), "user info");
         assertNull(LetThrough.domain(k -> {
             throw new SecurityException("no env");
         }));
