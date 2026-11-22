@@ -5,6 +5,7 @@ import java.net.URISyntaxException;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
 import java.util.Locale;
+import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.regex.Pattern;
 import org.keycloak.authentication.RequiredActionContext;
@@ -52,19 +53,27 @@ final class LetThrough implements RequiredActionProvider {
     static final String ATTRIBUTE = "portcullisLetThrough";
     /** Set once the page was triggered in this authentication: never added again. */
     static final String DONE_NOTE = "portcullis.letthrough.done";
-    /** oauth2-proxy's callback path: its {@code state} carries the app's URL. */
-    static final String PROXY_CALLBACK = "/oauth2/callback";
 
     private static final Pattern HOST = Pattern.compile("[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*");
 
+    /** The forward-auth client (core's oauth2-proxy on {@code auth.<domain>}). */
+    static final String FORWARD_AUTH_CLIENT = "portcullis-forward-auth";
+
     private final Supplier<SigninConfig> config;
+    /** The environment (the process's; a test gives its own). */
+    private final Function<String, String> env;
 
     LetThrough() {
-        this(SigninConfig::current);
+        this(SigninConfig::current, System::getenv);
     }
 
     LetThrough(Supplier<SigninConfig> config) {
+        this(config, System::getenv);
+    }
+
+    LetThrough(Supplier<SigninConfig> config, Function<String, String> env) {
         this.config = config;
+        this.env = env;
     }
 
     /** True when this authentication was a real interactive sign-in that goes on to an app (see the class). */
@@ -103,7 +112,9 @@ final class LetThrough implements RequiredActionProvider {
             return;
         }
         a.setAuthNote(DONE_NOTE, "true");
-        LetThroughPage page = LetThroughPage.of(host(a.getRedirectUri(), a.getClientNote(OIDCLoginProtocol.STATE_PARAM)));
+        String clientId = a.getClient() == null ? null : a.getClient().getClientId();
+        LetThroughPage page = LetThroughPage.of(host(clientId, a.getRedirectUri(), a.getClientNote(OIDCLoginProtocol.STATE_PARAM),
+                config.get(), domain(env)));
         c.challenge(c.form().setAttribute(ATTRIBUTE, page).createForm(PAGE));
     }
 
@@ -114,35 +125,77 @@ final class LetThrough implements RequiredActionProvider {
     }
 
     /**
-     * The host the page names, lower case, or null (the page then says "the
-     * app"): the {@code redirect_uri}'s host (Keycloak validated it against
-     * the client). For oauth2-proxy's callback ({@link #PROXY_CALLBACK}: the
-     * forward-auth client's {@code auth.<domain>}) the app's host from its
-     * {@code state} ({@code <nonce>:<url>}, the URL query-escaped or not), only when it is the callback
-     * host's parent domain or under it ({@code files.example.com} for {@code
-     * auth.example.com}); a relative URL (the extra-domain proxy) keeps the
-     * callback's host. Only a plain DNS name of at most 253 characters is
-     * shown: no port, no IP literal, nothing else.
+     * The host the page names, lower case, or null (the page then says "your
+     * app"; contract §8.1 "Let through"):
+     * <ul>
+     * <li>the main forward-auth callback — client {@link #FORWARD_AUTH_CLIENT}
+     * and the {@code redirect_uri} host exactly {@code auth.<domain>}: the
+     * app's host from oauth2-proxy's {@code state} ({@code <nonce>:<url>},
+     * {@link #appUrl}) when it is {@code <domain>} or under it and one of the
+     * Hub's published {@code app_hosts}; anything else null — a crafted state
+     * never names a host the Hub doesn't publish, and {@code auth.<domain>}
+     * itself is never shown;</li>
+     * <li>every other request (an extra-domain callback, another client's
+     * own {@code /oauth2/callback}, a native-OIDC app): the {@code
+     * redirect_uri}'s host, which Keycloak validated against the client;
+     * the state is never read.</li>
+     * </ul>
+     * Only a plain DNS name of at most 253 characters is shown: no port, no
+     * IP literal, nothing else.
      */
-    static String host(String redirectUri, String state) {
+    static String host(String clientId, String redirectUri, String state, SigninConfig cfg, String domain) {
         URI r = parse(redirectUri);
         if (r == null || r.getHost() == null) {
             return null;
         }
         String h = r.getHost().toLowerCase(Locale.ROOT);
-        if (PROXY_CALLBACK.equals(r.getPath()) && state != null) {
-            int colon = state.indexOf(':');
-            URI app = colon < 0 ? null : parse(appUrl(state.substring(colon + 1)));
-            String parent = parent(h);
-            if (app != null && app.getHost() != null && parent != null
-                    && ("https".equalsIgnoreCase(app.getScheme()) || "http".equalsIgnoreCase(app.getScheme()))) {
-                String ah = app.getHost().toLowerCase(Locale.ROOT);
-                if (ah.equals(parent) || ah.endsWith("." + parent)) {
-                    h = ah;
-                }
-            }
+        if (FORWARD_AUTH_CLIENT.equals(clientId) && domain != null && h.equals("auth." + domain)) {
+            return publishedApp(state, cfg, domain);
         }
+        return safe(h);
+    }
+
+    /** The app host in oauth2-proxy's state, when published under domain; else null. */
+    private static String publishedApp(String state, SigninConfig cfg, String domain) {
+        if (state == null || cfg == null) {
+            return null;
+        }
+        int colon = state.indexOf(':');
+        String raw = colon < 0 ? null : appUrl(state.substring(colon + 1));
+        URI app = parse(raw);
+        if (app == null || app.getHost() == null
+                || !("https".equalsIgnoreCase(app.getScheme()) || "http".equalsIgnoreCase(app.getScheme()))) {
+            return null;
+        }
+        String ah = safe(app.getHost().toLowerCase(Locale.ROOT));
+        if (ah == null || !(ah.equals(domain) || ah.endsWith("." + domain)) || !cfg.appHost(ah)) {
+            return null;
+        }
+        return ah;
+    }
+
+    private static String safe(String h) {
         return h.length() <= 253 && HOST.matcher(h).matches() ? h : null;
+    }
+
+    /**
+     * The Portcullis domain: the host of the Keycloak env {@code
+     * PORTCULLIS_PORTAL_URL} (core: {@code https://<domain>/}), lower case;
+     * null when it is unset or not an http(s) URL with a plain host.
+     */
+    static String domain(Function<String, String> env) {
+        String v;
+        try {
+            v = env.apply(ImpersonationResource.PORTAL_URL_ENV);
+        } catch (RuntimeException e) {
+            return null;
+        }
+        URI u = v == null ? null : parse(v.trim());
+        if (u == null || u.getHost() == null || u.getRawUserInfo() != null
+                || !("https".equals(u.getScheme()) || "http".equals(u.getScheme()))) {
+            return null;
+        }
+        return safe(u.getHost().toLowerCase(Locale.ROOT));
     }
 
     /**
@@ -160,15 +213,6 @@ final class LetThrough implements RequiredActionProvider {
             }
         }
         return raw;
-    }
-
-    /** example.com for auth.example.com; null with fewer than three labels. */
-    private static String parent(String h) {
-        int dot = h.indexOf('.');
-        if (dot < 0 || h.indexOf('.', dot + 1) < 0) {
-            return null;
-        }
-        return h.substring(dot + 1);
     }
 
     private static URI parse(String s) {

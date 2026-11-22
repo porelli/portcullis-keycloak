@@ -25,10 +25,15 @@ final class Configs {
 
     /** methods (a JSON list body), add_stronger, templates and clients (JSON object bodies). */
     static SigninConfig of(String methods, boolean addStronger, String templates, String clients) {
+        return of(methods, addStronger, templates, clients, "");
+    }
+
+    /** The same with app_hosts (a JSON list body: sorted, quoted hostnames). */
+    static SigninConfig of(String methods, boolean addStronger, String templates, String clients, String appHosts) {
         String body = """
             {"version": 1, "methods": [%s], "add_stronger": %s, "templates": {%s}, "clients": {%s},
-             "authenticators": {}, "mds": {"serial": 1, "next_update": "2026-12-01T00:00:00Z"}}
-            """.formatted(methods, addStronger, templates, clients);
+             "authenticators": {}, "mds": {"serial": 1, "next_update": "2026-12-01T00:00:00Z"}, "app_hosts": [%s]}
+            """.formatted(methods, addStronger, templates, clients, appHosts);
         try {
             SigninConfig c = SigninConfig.parse(body.getBytes(StandardCharsets.UTF_8));
             if (c == SigninConfig.DENY_ALL) {

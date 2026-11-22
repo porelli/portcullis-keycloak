@@ -102,7 +102,7 @@ final class Fixtures {
         String body = """
             {"version": 1, "methods": ["passkey_device", "passkey_synced", "security_key", "yubikey_cert"],
              "add_stronger": %s, "templates": {}, "clients": {}, "authenticators": {%s},
-             "mds": {"serial": %d, "next_update": "2026-12-01T00:00:00Z"}}
+             "mds": {"serial": %d, "next_update": "2026-12-01T00:00:00Z"}, "app_hosts": []}
             """.formatted(addStronger, j, serial);
         try {
             SigninConfig c = SigninConfig.parse(body.getBytes(StandardCharsets.UTF_8));

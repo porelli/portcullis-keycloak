@@ -135,7 +135,7 @@ def check(ok, what):
 def write_config(methods, add_stronger, templates=None):
     doc = {"version": 1, "methods": sorted(methods), "add_stronger": add_stronger,
            "templates": {"standard": STANDARD} if templates is None else templates, "clients": {}, "authenticators": {},
-           "mds": {"serial": 1, "next_update": "2026-12-01T00:00:00Z"}}
+           "mds": {"serial": 1, "next_update": "2026-12-01T00:00:00Z"}, "app_hosts": []}
     path = os.path.join(HUB_DATA, "signin-keycloak.json")
     tmp = path + ".tmp"
     with open(tmp, "w") as f:
@@ -1037,7 +1037,7 @@ def totp_config(add_stronger, smoke_template=None):
     doc = {"version": 1, "methods": sorted(TOTP_METHODS), "add_stronger": add_stronger,
            "templates": {} if smoke_template is None else {"code": smoke_template},
            "clients": {} if smoke_template is None else {CLIENT: {"template": "code", "name": "Smoke"}},
-           "authenticators": {}, "mds": {"serial": 1, "next_update": "2026-12-01T00:00:00Z"}}
+           "authenticators": {}, "mds": {"serial": 1, "next_update": "2026-12-01T00:00:00Z"}, "app_hosts": []}
     path = os.path.join(HUB_DATA, "signin-keycloak.json")
     with open(path + ".tmp", "w") as f:
         json.dump(doc, f)

@@ -169,41 +169,105 @@ class LetThroughTest {
         assertEquals(History.SSO, a.kindAtSuccess);
     }
 
-    @Test
-    void hostOfTheRedirect() {
-        assertEquals("cloud.example.com", LetThrough.host("https://cloud.example.com/cb", null));
-        assertEquals("cloud.example.com", LetThrough.host("https://cloud.example.com:8443/cb", "n:https://evil.test/"));
-        assertNull(LetThrough.host(null, null));
-        assertNull(LetThrough.host("not a uri", null));
-        assertNull(LetThrough.host("/relative", null));
-        assertNull(LetThrough.host("https://[::1]/cb", null));
-        assertNull(LetThrough.host("https://xn--e1afmkfd.example.com_/cb", null));
-        assertEquals("localhost", LetThrough.host("http://localhost:18081/cb", null));
+    static final String D = "portcullis.example";
+    static final String FA = LetThrough.FORWARD_AUTH_CLIENT;
+    static final String CB = "https://auth." + D + "/oauth2/callback";
+    /** The Hub publishes the core pages and two apps. */
+    static final SigninConfig HOSTS = Configs.of(Configs.DEFAULT_METHODS, false, "", "",
+            "\"cloud." + D + "\", \"hub." + D + "\", \"people." + D + "\", \"" + D + "\", \"tv.home." + D + "\"");
+
+    static String host(String client, String redirect, String state) {
+        return LetThrough.host(client, redirect, state, HOSTS, D);
     }
 
     @Test
-    void forwardAuthNamesTheAppFromItsState() {
-        String cb = "https://auth.example.com/oauth2/callback";
-        assertEquals("files.example.com", LetThrough.host(cb, "abc123:https://files.example.com/some/path?q=1"));
-        assertEquals("example.com", LetThrough.host(cb, "abc123:https://example.com/"));
-        assertEquals("a.b.example.com", LetThrough.host(cb, "n:https://A.B.example.com/"));
-        // oauth2-proxy 7.15 query-escapes the URL in its state.
-        assertEquals("hwk.portcullis.local", LetThrough.host("https://auth.portcullis.local/oauth2/callback",
-                "0lWeTIvMS_2jYLWP0Tj5PR-3mi8Nwgw1FdjfLVg6vTc:https%3A%2F%2Fhwk.portcullis.local%2F"));
-        assertEquals("auth.example.com", LetThrough.host(cb, "n:https%3A%2F%2Fevil.test%2F"));
-        assertEquals("auth.example.com", LetThrough.host(cb, "n:https%3A%2F%2Fexample.com.evil.test%2F"));
-        assertEquals("auth.example.com", LetThrough.host(cb, "n:https%3A%2F%2F%zz"));
-        // Outside the domain, a look-alike or no URL: the callback's own host.
-        assertEquals("auth.example.com", LetThrough.host(cb, "n:https://evil.test/"));
-        assertEquals("auth.example.com", LetThrough.host(cb, "n:https://notexample.com/"));
-        assertEquals("auth.example.com", LetThrough.host(cb, "n:https://example.com.evil.test/"));
-        assertEquals("auth.example.com", LetThrough.host(cb, "n:javascript:alert(1)"));
-        assertEquals("auth.example.com", LetThrough.host(cb, "no-colon"));
-        assertEquals("auth.example.com", LetThrough.host(cb, null));
-        // The extra-domain proxy: a relative URL, the callback is on the app's host.
-        assertEquals("app.other.org", LetThrough.host("https://app.other.org/oauth2/callback", "n:/dashboard"));
-        // Only for oauth2-proxy's callback path.
-        assertEquals("auth.example.com", LetThrough.host("https://auth.example.com/cb", "n:https://files.example.com/"));
+    void hostOfTheRedirect() {
+        assertEquals("cloud.example.com", host("nextcloud", "https://cloud.example.com/cb", null));
+        assertEquals("cloud.example.com", host("nextcloud", "https://Cloud.Example.com:8443/cb", "n:https://evil.test/"));
+        assertNull(host("nextcloud", null, null));
+        assertNull(host("nextcloud", "not a uri", null));
+        assertNull(host("nextcloud", "/relative", null));
+        assertNull(host("nextcloud", "https://[::1]/cb", null));
+        assertNull(host("nextcloud", "https://xn--e1afmkfd.example.com_/cb", null));
+        assertEquals("localhost", host("nextcloud", "http://localhost:18081/cb", null));
+    }
+
+    @Test
+    void forwardAuthNamesOnlyAPublishedHostFromItsState() {
+        // A published host, plain or query-escaped (oauth2-proxy 7.15), the apex and a deeper one.
+        assertEquals("cloud." + D, host(FA, CB, "abc123:https://cloud." + D + "/some/path?q=1"));
+        assertEquals("cloud." + D, host(FA, CB, "abc123:https%3A%2F%2Fcloud." + D + "%2Fsome%2Fpath"));
+        assertEquals(D, host(FA, CB, "abc123:https://" + D + "/"));
+        assertEquals("tv.home." + D, host(FA, CB, "n:https://TV.Home." + D + "/"));
+        // A crafted state naming a host under <d> that the Hub doesn't publish: no name at all.
+        assertNull(host(FA, CB, "n:https://reset-your-password." + D + "/"));
+        assertNull(host(FA, CB, "n:https%3A%2F%2Freset-your-password." + D + "%2F"));
+        // Outside the domain (published or not), a look-alike, no URL: no name, never auth.<d>.
+        assertNull(host(FA, CB, "n:https://evil.test/"));
+        assertNull(host(FA, CB, "n:https://not" + D + "/"));
+        assertNull(host(FA, CB, "n:https://cloud." + D + ".evil.test/"));
+        assertNull(host(FA, CB, "n:javascript:alert(1)"));
+        assertNull(host(FA, CB, "n:/dashboard"));
+        assertNull(host(FA, CB, "no-colon"));
+        assertNull(host(FA, CB, null));
+        assertNull(host(FA, CB, "n:https%3A%2F%2F%zz"));
+        // A published host with a port or user info: the host only, still checked.
+        assertEquals("cloud." + D, host(FA, CB, "n:https://x@cloud." + D + ":8443/"));
+        // DENY_ALL publishes nothing.
+        assertNull(LetThrough.host(FA, CB, "n:https://cloud." + D + "/", SigninConfig.DENY_ALL, D));
+    }
+
+    @Test
+    void theStateIsReadOnlyForTheMainForwardAuthCallback() {
+        String state = "n:https://cloud." + D + "/";
+        // An extra-domain app at an apex under a two-label suffix: its own validated callback host.
+        assertEquals("example.co.uk", host(FA, "https://example.co.uk/oauth2/callback", "n:https://barclays.co.uk/"));
+        assertEquals("example.co.uk", host(FA, "https://example.co.uk/oauth2/callback", state));
+        // A duckdns-style parent: never another *.duckdns.org name.
+        assertEquals("myhome.duckdns.org", host(FA, "https://myhome.duckdns.org/oauth2/callback", "n:https://bank.duckdns.org/"));
+        // An enrolled extra-domain host under <d>'s own parent label structure: its own host.
+        assertEquals("app.other.org", host(FA, "https://app.other.org/oauth2/callback", "n:/dashboard"));
+        // Another client with its own oauth2-proxy at /oauth2/callback: its own host, never the state.
+        assertEquals("auth." + D, host("grafana", CB, state));
+        assertEquals("grafana." + D, host("grafana", "https://grafana." + D + "/oauth2/callback", "n:https://hub." + D + "/"));
+        // The forward-auth client on a callback that isn't exactly auth.<d>.
+        assertEquals("x.auth." + D, host(FA, "https://x.auth." + D + "/oauth2/callback", state));
+        // No domain configured: the state is never read.
+        assertEquals("auth." + D, LetThrough.host(FA, CB, state, HOSTS, null));
+    }
+
+    @Test
+    void theDomainComesFromThePortalUrl() {
+        assertEquals(D, LetThrough.domain(Map.of("PORTCULLIS_PORTAL_URL", "https://" + D + "/")::get));
+        assertEquals(D, LetThrough.domain(Map.of("PORTCULLIS_PORTAL_URL", " https://Portcullis.Example:8443/x ")::get));
+        assertNull(LetThrough.domain(Map.<String, String>of()::get));
+        assertNull(LetThrough.domain(Map.of("PORTCULLIS_PORTAL_URL", "ftp://" + D + "/")::get));
+        assertNull(LetThrough.domain(Map.of("PORTCULLIS_PORTAL_URL", "https://u@" + D + "/")::get));
+        assertNull(LetThrough.domain(Map.of("PORTCULLIS_PORTAL_URL", "not a url")::get));
+        assertNull(LetThrough.domain(k -> {
+            throw new SecurityException("no env");
+        }));
+    }
+
+    @Test
+    void challengeNamesThePublishedForwardAuthApp() {
+        Action a = new Action().password();
+        a.signIn.clientId = FA;
+        a.signIn.redirectUri = CB;
+        a.signIn.clientNotes.put("state", "n:https%3A%2F%2Fcloud." + D + "%2F");
+        SigninConfig cfg = Configs.of("\"passkey_device\", \"passkey_synced\", \"password\", \"security_key\", \"totp\", \"yubikey_cert\"",
+                false, "", "", "\"cloud." + D + "\"");
+        Map<String, String> env = Map.of("PORTCULLIS_PORTAL_URL", "https://" + D + "/");
+        new LetThrough(() -> cfg, env::get).requiredActionChallenge(a.context);
+        assertEquals("cloud." + D, a.page().getHost());
+
+        Action crafted = new Action().password();
+        crafted.signIn.clientId = FA;
+        crafted.signIn.redirectUri = CB;
+        crafted.signIn.clientNotes.put("state", "n:https://reset-your-password." + D + "/");
+        new LetThrough(() -> cfg, env::get).requiredActionChallenge(crafted.context);
+        assertEquals(Status.CHALLENGE, crafted.status);
+        assertNull(crafted.page().getHost(), "a crafted, unpublished host is never named");
     }
 
     @Test
@@ -221,6 +285,6 @@ class LetThroughTest {
 
         String app = NeedsStrongerTemplateTest.render(LetThrough.PAGE,
                 Map.of(LetThrough.ATTRIBUTE, LetThroughPage.of(null), "url", url));
-        assertTrue(app.contains("Let through — opening the app…"), app);
+        assertTrue(app.contains("Let through — opening your app…"), app);
     }
 }

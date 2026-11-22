@@ -66,6 +66,9 @@ public final class SigninConfig {
     static final long MAX_BYTES = 32L << 20;
 
     private static final Pattern TEMPLATE_ID = Pattern.compile("^[a-z][a-z0-9-]{0,31}$");
+    /** A published hostname (contract §8.1 {@code app_hosts}). */
+    static final Pattern APP_HOST = Pattern.compile("[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*");
+    static final int MAX_APP_HOSTS = 4096;
     private static final Set<String> KINDS = Set.of("security_key", "passkey_device");
     private static final Set<String> STATUSES = Set.of("certified", "revoked");
 
@@ -82,7 +85,7 @@ public final class SigninConfig {
 
     /** Every method off, every client's template unmeetable, nothing trusted. */
     public static final SigninConfig DENY_ALL =
-            new SigninConfig(true, Set.of(), false, Map.of(), Map.of(), Map.of(), -1, Instant.EPOCH);
+            new SigninConfig(true, Set.of(), false, Map.of(), Map.of(), Map.of(), -1, Instant.EPOCH, Set.of());
 
     private final boolean denyAll;
     private final Set<String> methods;
@@ -92,11 +95,13 @@ public final class SigninConfig {
     private final Map<UUID, Trust> authenticators;
     private final long mdsSerial;
     private final Instant mdsNextUpdate;
+    private final Set<String> appHosts;
 
     private record Client(String template, String name) {}
 
     private SigninConfig(boolean denyAll, Set<String> methods, boolean addStronger, Map<String, Rule> templates,
-            Map<String, Client> clients, Map<UUID, Trust> authenticators, long mdsSerial, Instant mdsNextUpdate) {
+            Map<String, Client> clients, Map<UUID, Trust> authenticators, long mdsSerial, Instant mdsNextUpdate,
+            Set<String> appHosts) {
         this.denyAll = denyAll;
         this.methods = methods;
         this.addStronger = addStronger;
@@ -105,6 +110,7 @@ public final class SigninConfig {
         this.authenticators = authenticators;
         this.mdsSerial = mdsSerial;
         this.mdsNextUpdate = mdsNextUpdate;
+        this.appHosts = appHosts;
     }
 
     /** Whether method is switched on (and not {@link Methods#UNAVAILABLE}). */
@@ -155,6 +161,15 @@ public final class SigninConfig {
         return c == null ? Optional.empty() : Optional.of(c.name());
     }
 
+    /**
+     * Whether host is one of the hostnames the Hub publishes ({@code
+     * app_hosts}, contract §8.1): the "Let through" page may name it. A
+     * display list only; none in {@link #DENY_ALL}.
+     */
+    public boolean appHost(String host) {
+        return host != null && appHosts.contains(host);
+    }
+
     /** The trust-list entry of an authenticator model. */
     public Optional<Trust> authenticator(UUID aaguid) {
         return aaguid == null ? Optional.empty() : Optional.ofNullable(authenticators.get(aaguid));
@@ -169,7 +184,8 @@ public final class SigninConfig {
             @JsonProperty(value = "templates", required = true) Map<String, JsonNode> templates,
             @JsonProperty(value = "clients", required = true) Map<String, ClientJson> clients,
             @JsonProperty(value = "authenticators", required = true) Map<String, TrustJson> authenticators,
-            @JsonProperty(value = "mds", required = true) MdsJson mds) {}
+            @JsonProperty(value = "mds", required = true) MdsJson mds,
+            @JsonProperty(value = "app_hosts", required = true) List<String> appHosts) {}
 
     private record ClientJson(
             @JsonProperty(value = "template", required = true) String template,
@@ -364,8 +380,27 @@ public final class SigninConfig {
             throw new IllegalArgumentException("mds.next_update isn't RFC 3339");
         }
 
+        // app_hosts: lowercase DNS names, sorted, each once, at most MAX_APP_HOSTS.
+        List<String> hs = f.appHosts();
+        if (hs.size() > MAX_APP_HOSTS) {
+            throw new IllegalArgumentException("app_hosts: more than " + MAX_APP_HOSTS + " hosts");
+        }
+        Set<String> appHosts = new LinkedHashSet<>();
+        String prevHost = null;
+        for (String h : hs) {
+            if (h == null || h.length() > 253 || !APP_HOST.matcher(h).matches()) {
+                throw new IllegalArgumentException("app_hosts: a value that isn't a lowercase DNS name");
+            }
+            if (prevHost != null && prevHost.compareTo(h) >= 0) {
+                throw new IllegalArgumentException("app_hosts: not sorted, or listed twice");
+            }
+            appHosts.add(h);
+            prevHost = h;
+        }
+
         return new SigninConfig(false, Collections.unmodifiableSet(methods), f.addStronger(),
-                Map.copyOf(templates), Map.copyOf(clients), Map.copyOf(authenticators), f.mds().serial(), next);
+                Map.copyOf(templates), Map.copyOf(clients), Map.copyOf(authenticators), f.mds().serial(), next,
+                Collections.unmodifiableSet(appHosts));
     }
 
     /**

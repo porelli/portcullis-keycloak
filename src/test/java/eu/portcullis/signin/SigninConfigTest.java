@@ -5,6 +5,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.webauthn4j.test.TestAttestationUtil;
@@ -52,7 +53,8 @@ class SigninConfigTest {
               "authenticators": {
                 "%s": {"kind": "security_key", "status": "certified", "roots": ["%s"]}
               },
-              "mds": {"serial": 87, "next_update": "2026-12-01T00:00:00Z"}
+              "mds": {"serial": 87, "next_update": "2026-12-01T00:00:00Z"},
+              "app_hosts": ["cloud.example.com", "example.com", "hub.example.com"]
             }
             """.formatted(AAGUID, root());
     }
@@ -114,7 +116,7 @@ class SigninConfigTest {
         // The before-the-first-BLOB shape, nothing listed.
         String empty = """
             {"version":1,"methods":[],"add_stronger":true,"templates":{},"clients":{},
-             "authenticators":{},"mds":{"serial":0,"next_update":"0001-01-01T00:00:00Z"}}""";
+             "authenticators":{},"mds":{"serial":0,"next_update":"0001-01-01T00:00:00Z"},"app_hosts":[]}""";
         SigninConfig e = SigninConfig.load(write(dir, "empty.json", empty));
         assertNotSame(SigninConfig.DENY_ALL, e);
         assertTrue(e.addStronger());
@@ -131,6 +133,24 @@ class SigninConfigTest {
         byte[] der = Base64.getDecoder().decode(b64);
         byte[] more = java.util.Arrays.copyOf(der, der.length + 1);
         return Base64.getEncoder().encodeToString(more);
+    }
+
+    @Test
+    void appHostsAreTheHubsDisplayList() throws Exception {
+        SigninConfig c = SigninConfig.parse(valid().getBytes(StandardCharsets.UTF_8));
+        assertTrue(c.appHost("cloud.example.com"));
+        assertTrue(c.appHost("example.com"));
+        assertFalse(c.appHost("files.example.com"));
+        assertFalse(c.appHost("CLOUD.example.com"));
+        assertFalse(c.appHost(null));
+        assertFalse(SigninConfig.DENY_ALL.appHost("cloud.example.com"));
+        // At most 4096.
+        StringBuilder many = new StringBuilder();
+        for (int i = 0; i < SigninConfig.MAX_APP_HOSTS + 1; i++) {
+            many.append(i == 0 ? "" : ", ").append("\"h%05d.example.com\"".formatted(i));
+        }
+        String big = valid().replace("[\"cloud.example.com\", \"example.com\", \"hub.example.com\"]", "[" + many + "]");
+        assertThrows(IllegalArgumentException.class, () -> SigninConfig.parse(big.getBytes(StandardCharsets.UTF_8)));
     }
 
     @Test
@@ -201,7 +221,7 @@ class SigninConfigTest {
 
         String two = """
             {"version": 1, "methods": [%s], "add_stronger": false, "templates": {}, "clients": {},
-             "authenticators": {}, "mds": {"serial": 1, "next_update": "2026-12-01T00:00:00Z"}}""";
+             "authenticators": {}, "mds": {"serial": 1, "next_update": "2026-12-01T00:00:00Z"}, "app_hosts": []}""";
         assertTrue(SigninConfig.load(write(dir, "two.json", two.formatted("\"passkey_synced\", \"totp\""))).on("totp"));
         assertDenyAll(SigninConfig.load(write(dir, "unsorted.json", two.formatted("\"totp\", \"passkey_synced\""))), "totp before passkey_synced");
         // A template with a code-only alternative refuses the whole file.
@@ -255,6 +275,19 @@ class SigninConfigTest {
             {"a negative serial", ok.replace("\"serial\": 87", "\"serial\": -1")},
             {"a serial as a string", ok.replace("\"serial\": 87", "\"serial\": \"87\"")},
             {"a next_update that isn't RFC 3339", ok.replace("2026-12-01T00:00:00Z", "December 1st")},
+            {"app_hosts missing", ok.replaceAll(",\\s*\"app_hosts\": \\[[^\\]]*\\]", "")},
+            {"app_hosts null", ok.replace("\"app_hosts\": [\"cloud.example.com\", \"example.com\", \"hub.example.com\"]", "\"app_hosts\": null")},
+            {"app_hosts as a string", ok.replace("\"app_hosts\": [\"cloud.example.com\", \"example.com\", \"hub.example.com\"]", "\"app_hosts\": \"example.com\"")},
+            {"an app host not sorted", ok.replace("\"app_hosts\": [\"cloud.example.com\", \"example.com\", \"hub.example.com\"]", "\"app_hosts\": [\"example.com\", \"cloud.example.com\"]")},
+            {"an app host listed twice", ok.replace("\"app_hosts\": [\"cloud.example.com\", \"example.com\", \"hub.example.com\"]", "\"app_hosts\": [\"example.com\", \"example.com\"]")},
+            {"an app host in upper case", ok.replace("\"app_hosts\": [\"cloud.example.com\", \"example.com\", \"hub.example.com\"]", "\"app_hosts\": [\"Cloud.example.com\"]")},
+            {"an app host with a port", ok.replace("\"app_hosts\": [\"cloud.example.com\", \"example.com\", \"hub.example.com\"]", "\"app_hosts\": [\"cloud.example.com:443\"]")},
+            {"an app host with a trailing dot", ok.replace("\"app_hosts\": [\"cloud.example.com\", \"example.com\", \"hub.example.com\"]", "\"app_hosts\": [\"cloud.example.com.\"]")},
+            {"an app host that is a URL", ok.replace("\"app_hosts\": [\"cloud.example.com\", \"example.com\", \"hub.example.com\"]", "\"app_hosts\": [\"https://cloud.example.com/\"]")},
+            {"an empty app host", ok.replace("\"app_hosts\": [\"cloud.example.com\", \"example.com\", \"hub.example.com\"]", "\"app_hosts\": [\"\"]")},
+            {"a null app host", ok.replace("\"app_hosts\": [\"cloud.example.com\", \"example.com\", \"hub.example.com\"]", "\"app_hosts\": [null]")},
+            {"an app host as a number", ok.replace("\"app_hosts\": [\"cloud.example.com\", \"example.com\", \"hub.example.com\"]", "\"app_hosts\": [5]")},
+            {"an app host over 253 characters", ok.replace("\"app_hosts\": [\"cloud.example.com\", \"example.com\", \"hub.example.com\"]", "\"app_hosts\": [\"" + "a.".repeat(127) + "a\"]")},
         };
         for (String[] b : bad) {
             assertNotEquals(ok, b[1], b[0] + ": the mutation applies");
