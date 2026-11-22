@@ -122,6 +122,17 @@ class LetThroughTest {
         action().evaluateTriggers(aia.context);
         assertTrue(aia.signIn.requiredActions.isEmpty());
 
+        // After the action ran Keycloak drops kc_action, sets kc_action_status and evaluates again.
+        Action after = new Action().password();
+        after.signIn.clientNotes.put(Constants.KC_ACTION_STATUS, "success");
+        action().evaluateTriggers(after.context);
+        assertTrue(after.signIn.requiredActions.isEmpty());
+
+        Action executing = new Action().password();
+        executing.signIn.clientNotes.put(Constants.KC_ACTION_EXECUTING, "delete_credential");
+        action().evaluateTriggers(executing.context);
+        assertTrue(executing.signIn.requiredActions.isEmpty());
+
         Action token = new Action().password();
         token.signIn.authNotes.put(AuthenticationManager.END_AFTER_REQUIRED_ACTIONS, "true");
         action().evaluateTriggers(token.context);
@@ -176,6 +187,12 @@ class LetThroughTest {
         assertEquals("files.example.com", LetThrough.host(cb, "abc123:https://files.example.com/some/path?q=1"));
         assertEquals("example.com", LetThrough.host(cb, "abc123:https://example.com/"));
         assertEquals("a.b.example.com", LetThrough.host(cb, "n:https://A.B.example.com/"));
+        // oauth2-proxy 7.15 query-escapes the URL in its state.
+        assertEquals("hwk.portcullis.local", LetThrough.host("https://auth.portcullis.local/oauth2/callback",
+                "0lWeTIvMS_2jYLWP0Tj5PR-3mi8Nwgw1FdjfLVg6vTc:https%3A%2F%2Fhwk.portcullis.local%2F"));
+        assertEquals("auth.example.com", LetThrough.host(cb, "n:https%3A%2F%2Fevil.test%2F"));
+        assertEquals("auth.example.com", LetThrough.host(cb, "n:https%3A%2F%2Fexample.com.evil.test%2F"));
+        assertEquals("auth.example.com", LetThrough.host(cb, "n:https%3A%2F%2F%zz"));
         // Outside the domain, a look-alike or no URL: the callback's own host.
         assertEquals("auth.example.com", LetThrough.host(cb, "n:https://evil.test/"));
         assertEquals("auth.example.com", LetThrough.host(cb, "n:https://notexample.com/"));

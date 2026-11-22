@@ -2,6 +2,8 @@ package eu.portcullis.signin;
 
 import java.net.URI;
 import java.net.URISyntaxException;
+import java.net.URLDecoder;
+import java.nio.charset.StandardCharsets;
 import java.util.Locale;
 import java.util.function.Supplier;
 import java.util.regex.Pattern;
@@ -30,7 +32,8 @@ import org.keycloak.sessions.AuthenticationSessionModel;
  * this authentication ({@link TemplateAuthenticator#ranMethods}: a
  * certificate, a passkey, a password or a code — never the SSO cookie alone,
  * so never on SSO reuse or a silent {@code prompt=none}), not an
- * application-initiated action ({@code kc_action}), not an action-token flow
+ * application-initiated action ({@code kc_action}, nor after one ran:
+ * {@code kc_action_status}), not an action-token flow
  * that ends on Keycloak's info page, with a {@code redirect_uri}; and at most
  * once per authentication ({@link #DONE_NOTE}). Its priority puts it after
  * every other required action (core's realm: 1000).</li>
@@ -69,7 +72,11 @@ final class LetThrough implements RequiredActionProvider {
         if (a == null || cfg == null) {
             return false;
         }
+        // An application-initiated action, also once it ran: Keycloak then drops kc_action,
+        // sets kc_action_status and evaluates the triggers again.
         if (a.getClientNote(Constants.KC_ACTION) != null
+                || a.getClientNote(Constants.KC_ACTION_STATUS) != null
+                || a.getClientNote(Constants.KC_ACTION_EXECUTING) != null
                 || a.getAuthNote(AuthenticationManager.END_AFTER_REQUIRED_ACTIONS) != null
                 || a.getRedirectUri() == null) {
             return false;
@@ -111,7 +118,7 @@ final class LetThrough implements RequiredActionProvider {
      * app"): the {@code redirect_uri}'s host (Keycloak validated it against
      * the client). For oauth2-proxy's callback ({@link #PROXY_CALLBACK}: the
      * forward-auth client's {@code auth.<domain>}) the app's host from its
-     * {@code state} ({@code <nonce>:<url>}), only when it is the callback
+     * {@code state} ({@code <nonce>:<url>}, the URL query-escaped or not), only when it is the callback
      * host's parent domain or under it ({@code files.example.com} for {@code
      * auth.example.com}); a relative URL (the extra-domain proxy) keeps the
      * callback's host. Only a plain DNS name of at most 253 characters is
@@ -125,7 +132,7 @@ final class LetThrough implements RequiredActionProvider {
         String h = r.getHost().toLowerCase(Locale.ROOT);
         if (PROXY_CALLBACK.equals(r.getPath()) && state != null) {
             int colon = state.indexOf(':');
-            URI app = colon < 0 ? null : parse(state.substring(colon + 1));
+            URI app = colon < 0 ? null : parse(appUrl(state.substring(colon + 1)));
             String parent = parent(h);
             if (app != null && app.getHost() != null && parent != null
                     && ("https".equalsIgnoreCase(app.getScheme()) || "http".equalsIgnoreCase(app.getScheme()))) {
@@ -136,6 +143,23 @@ final class LetThrough implements RequiredActionProvider {
             }
         }
         return h.length() <= 253 && HOST.matcher(h).matches() ? h : null;
+    }
+
+    /**
+     * oauth2-proxy's app URL as its {@code state} carries it: query-escaped
+     * ({@code https%3A%2F%2Ffiles.example.com%2F}, oauth2-proxy 7.15) is
+     * unescaped once; a plain URL is kept as it is.
+     */
+    static String appUrl(String raw) {
+        String lower = raw.toLowerCase(Locale.ROOT);
+        if (lower.startsWith("https%3a") || lower.startsWith("http%3a")) {
+            try {
+                return URLDecoder.decode(raw, StandardCharsets.UTF_8);
+            } catch (IllegalArgumentException e) {
+                return null;
+            }
+        }
+        return raw;
     }
 
     /** example.com for auth.example.com; null with fewer than three labels. */
