@@ -87,6 +87,10 @@ final class Flow {
     UserSessionModel attached;
     AuthenticatorConfigModel authenticatorConfig;
     String clientId = "nextcloud";
+    /** The authorization request's redirect_uri (Keycloak validated it). */
+    String redirectUri = "https://cloud.example.com/apps/oidc/callback";
+    /** The authentication session's required actions. */
+    final java.util.Set<String> requiredActions = new java.util.LinkedHashSet<>();
     /** This request's URI (default: the authorize endpoint with its query). */
     URI requestUri = BASE.resolve("realms/portcullis/protocol/openid-connect/auth?client_id=nextcloud&state=s1");
     /** The authentication selections were cleared (no "Try another way"). */
@@ -147,6 +151,9 @@ final class Flow {
                 .on("getUserSessionNotes", a -> new HashMap<>(userSessionNotes))
                 .on("setUserSessionNote", a -> userSessionNotes.put((String) a[0], (String) a[1]))
                 .on("getAuthenticatedUser", a -> user)
+                .on("getRedirectUri", a -> redirectUri)
+                .on("getRequiredActions", a -> new java.util.LinkedHashSet<>(requiredActions))
+                .on("addRequiredAction", a -> requiredActions.add((String) a[0]))
                 .on("setAuthenticatedUser", a -> user = (UserModel) a[0])
                 .on("getClient", a -> client)
                 .on("getRealm", a -> realm)

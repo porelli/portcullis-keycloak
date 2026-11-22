@@ -45,7 +45,7 @@ class PasskeyAuthenticatorTest {
         String body = """
             {"version": 1, "methods": [%s], "add_stronger": false, "templates": {}, "clients": {},
              "authenticators": {"%s": {"kind": "%s", "status": "%s", "roots": []}},
-             "mds": {"serial": 1, "next_update": "2026-12-01T00:00:00Z"}}
+             "mds": {"serial": 1, "next_update": "2026-12-01T00:00:00Z"}, "app_hosts": []}
             """.formatted(Configs.DEFAULT_METHODS, MODEL, kind, status);
         try {
             return SigninConfig.parse(body.getBytes(StandardCharsets.UTF_8));

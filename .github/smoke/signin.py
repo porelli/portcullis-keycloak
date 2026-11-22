@@ -79,6 +79,7 @@ masked in the Actions log and never printed.
 """
 
 import base64
+import html as html_lib
 import re
 import json
 import os
@@ -89,7 +90,7 @@ import threading
 import time
 import urllib.error
 import urllib.parse
-from http.cookiejar import CookieJar
+from http.cookiejar import CookieJar, DefaultCookiePolicy
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import urllib.request
 
@@ -134,7 +135,7 @@ def check(ok, what):
 def write_config(methods, add_stronger, templates=None):
     doc = {"version": 1, "methods": sorted(methods), "add_stronger": add_stronger,
            "templates": {"standard": STANDARD} if templates is None else templates, "clients": {}, "authenticators": {},
-           "mds": {"serial": 1, "next_update": "2026-12-01T00:00:00Z"}}
+           "mds": {"serial": 1, "next_update": "2026-12-01T00:00:00Z"}, "app_hosts": []}
     path = os.path.join(HUB_DATA, "signin-keycloak.json")
     tmp = path + ".tmp"
     with open(tmp, "w") as f:
@@ -263,6 +264,13 @@ def main():
         events = {"added": 0, "asserted": 0}
         cdp.on("WebAuthn.credentialAdded", lambda e: events.__setitem__("added", events["added"] + 1))
         cdp.on("WebAuthn.credentialAsserted", lambda e: events.__setitem__("asserted", events["asserted"] + 1))
+        # Contract §8.1 "Let through": the page's form posts to the required action
+        # (execution=portcullis-let-through), a navigation of its own.
+        navs = []
+        page.on("request", lambda r: navs.append(r.url) if r.is_navigation_request() else None)
+
+        def let_through_posts(since):
+            return [u for u in navs[since:] if "/login-actions/required-action?" in u and "execution=portcullis-let-through" in u]
 
         # ── Password on ──
         write_config(["passkey_device", "passkey_synced", "password", "security_key", "yubikey_cert"], True)
@@ -279,9 +287,12 @@ def main():
         page.locator("#kc-login").click()
         page.wait_for_load_state("domcontentloaded")
         check(page.locator("#registerWebAuthn").count() == 1, "password on: the passkey registration follows the password sign-in")
+        mark_navs = len(navs)
         page.locator("#registerWebAuthn").click()
         page.wait_for_url("http://localhost:18081/**", timeout=30000)
         check(events["added"] == 1, "password on: a passkey was registered (virtual authenticator)")
+        check(len(let_through_posts(mark_navs)) == 1,
+              f"password on: one Let through page after the passkey registration, continued by its script ({len(let_through_posts(mark_navs))})")
         check(code_of(landed[-1]) is not None, "password on: signed in (authorization code)")
         # That LOGIN is sent after the required action, in the registration's
         # request with its own event builder: portcullis' required action put
@@ -324,10 +335,13 @@ def main():
             claims = id_token_of(code, FRESH_CLIENT)
             check(claims.get("pc_fresh") == "password", f"fresh sign-in with a password: pc_fresh=password (got {claims.get('pc_fresh')!r})")
         before = len(landed)
+        mark_navs = len(navs)
         page.goto(authorize_url(FRESH_CLIENT))
         page.wait_for_url("http://localhost:18081/**", timeout=30000)
         code = code_of(landed[-1]) if len(landed) > before else None
         check(code is not None, "SSO reuse on the fresh client: a code without a sign-in")
+        check(not let_through_posts(mark_navs) and not any("/login-actions/" in u for u in navs[mark_navs:]),
+              "SSO reuse: no Let through page (straight to the client)")
         if code:
             claims = id_token_of(code, FRESH_CLIENT)
             check("pc_fresh" not in claims, f"SSO reuse: no pc_fresh (got {claims.get('pc_fresh')!r})")
@@ -397,16 +411,38 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def cert_sign_in(header):
-    """A cold sign-in presenting one leaf: the authorization code, or None when it lands on a page."""
-    opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(CookieJar()), NoRedirect)
+LET_THROUGH_FORM = re.compile(r'<form id="portcullis-let-through-form" action="([^"]+)" method="post">')
+
+
+def let_through_action(html):
+    """The "Let through" page's form action (portcullis-let-through.ftl), HTML-unescaped, or None for any other page."""
+    m = LET_THROUGH_FORM.search(html)
+    return html_lib.unescape(m.group(1)) if m else None
+
+
+def cert_sign_in(header, let_through=None):
+    """A cold sign-in presenting one leaf: the authorization code, or None when it lands on a page.
+    The "Let through" page (contract §8.1) is posted as its script would; each one shown is
+    appended to let_through (its form action)."""
+    # Keycloak's cookies are Secure; browsers send them to http://localhost, urllib only when told
+    # (the Let through page's post needs the authentication session cookie).
+    jar = CookieJar(DefaultCookiePolicy(secure_protocols=("https", "wss", "http")))
+    opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar), NoRedirect)
     url = authorize_url()
+    data = None
     for _ in range(10):
-        req = urllib.request.Request(url, headers={"X-Forwarded-Tls-Client-Cert": header, "User-Agent": UA})
+        req = urllib.request.Request(url, data=data, headers={"X-Forwarded-Tls-Client-Cert": header, "User-Agent": UA})
+        data = None
         try:
             with opener.open(req) as r:
-                r.read()
-                return None  # a page (the passkey sign-in): not signed in
+                action = let_through_action(r.read().decode("utf-8", "replace"))
+                if action is None:
+                    return None  # a page (the passkey sign-in): not signed in
+                if let_through is not None:
+                    let_through.append(action)
+                url = urllib.parse.urljoin(url, action)
+                data = b""
+                continue
         except urllib.error.HTTPError as e:
             if e.code not in (301, 302, 303, 307):
                 return None
@@ -443,8 +479,12 @@ def x509_main():
     browser = leaf_header(os.path.join(pki, "leaves", "browser.pem"))
 
     x509_config(ALL_METHODS)
-    code = cert_sign_in(yubikey)
+    shown = []
+    code = cert_sign_in(yubikey, shown)
     check(code is not None, "x509 kinds: the YubiKey leaf signs in")
+    # Contract §8.1 "Let through": one page after the interactive sign-in, posted to the required action.
+    check(len(shown) == 1 and "/login-actions/required-action?" in shown[0] and "execution=portcullis-let-through" in shown[0],
+          f"x509 kinds: one Let through page, its form posting to the required action: {[u.split('?')[0] for u in shown]}")
     if code:
         amr = amr_of(code)
         check("mtls" in amr and "file" not in amr, f"x509 kinds: the YubiKey leaf's amr has mtls, never file: {amr}")
@@ -997,7 +1037,7 @@ def totp_config(add_stronger, smoke_template=None):
     doc = {"version": 1, "methods": sorted(TOTP_METHODS), "add_stronger": add_stronger,
            "templates": {} if smoke_template is None else {"code": smoke_template},
            "clients": {} if smoke_template is None else {CLIENT: {"template": "code", "name": "Smoke"}},
-           "authenticators": {}, "mds": {"serial": 1, "next_update": "2026-12-01T00:00:00Z"}}
+           "authenticators": {}, "mds": {"serial": 1, "next_update": "2026-12-01T00:00:00Z"}, "app_hosts": []}
     path = os.path.join(HUB_DATA, "signin-keycloak.json")
     with open(path + ".tmp", "w") as f:
         json.dump(doc, f)
@@ -1240,8 +1280,8 @@ def totp_main():
         if page.locator("#otp").count() == 1:
             page.fill("#otp", fresh_code(otp, used))
             page.locator("#kc-login").click()
-            page.wait_for_load_state("domcontentloaded")
-            time.sleep(1)
+            # Through the "Let through" page (contract §8.1), which continues on its own.
+            page.wait_for_url("http://localhost:18081/**", timeout=30000)
         code = code_of(landed_since(before) or "")
         claims = id_token_of(code, FRESH_CLIENT) if code else {}
         check(first and claims.get("pc_fresh") == "totp", f"totp_fresh: pc_fresh=totp (got {claims.get('pc_fresh')!r})")
