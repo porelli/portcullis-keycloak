@@ -157,7 +157,7 @@ jobs:
     env:
       # Contract §8.1 / plan D5: every provider id the extension ships so far
       # (space separated). The smoke run checks Keycloak lists each one.
-      PROVIDER_IDS: "webauthn-register-passwordless webauthn-register portcullis-security-key portcullis-device-passkey portcullis-passkey-store portcullis-reclassify portcullis-passkey portcullis-condition-passkey-kind portcullis-method portcullis-password-form portcullis-x509 portcullis-fresh auth-cookie portcullis-template portcullis-impersonate portcullis-impersonation portcullis-impersonation-expiry portcullis-impersonation-notice portcullis-otp CONFIGURE_TOTP portcullis-let-through"
+      PROVIDER_IDS: "webauthn-register-passwordless webauthn-register portcullis-security-key portcullis-device-passkey portcullis-passkey-store portcullis-reclassify portcullis-passkey portcullis-condition-passkey-kind portcullis-method portcullis-password-form portcullis-x509 portcullis-fresh auth-cookie portcullis-template portcullis-impersonate portcullis-impersonation portcullis-impersonation-expiry portcullis-impersonation-notice portcullis-otp CONFIGURE_TOTP portcullis-let-through portcullis-directory-outage"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -318,6 +318,24 @@ jobs:
           IMAGE: portcullis-keycloak:smoke
           PYTHON: /tmp/smoke-venv/bin/python
         run: bash .github/smoke/run.sh totp
+
+      # "the user directory unavailable" (contract §8.1; core Task 33b): an
+      # LDAP federation like core's (NO_CACHE, READ_ONLY, removeInvalidUsers,
+      # 5 s timeouts) on glauth (pinned in run.sh), four password sessions,
+      # then the LDAP server removed: a refresh answers 503
+      # temporarily_unavailable (never invalid_grant), an SSO authorize the
+      # 503 page with KEYCLOAK_IDENTITY kept; the revocation endpoint and a
+      # logout still end their sessions while portcullis-directory-outage
+      # takes those sessions' refreshes; a person deleted meanwhile is
+      # refused after it (invalid_grant, the sign-in page, the cookie
+      # expired, the Keycloak copy removed); the kept SSO cookie signs in
+      # without a password once the directory answers; no password in the
+      # log, no error naming portcullis.
+      - name: directory outage
+        env:
+          IMAGE: portcullis-keycloak:smoke
+          PYTHON: /tmp/smoke-venv/bin/python
+        run: bash .github/smoke/run.sh outage
 
       # Both platforms, never pushed: every run checks the arm64 image
       # builds. Main's publishing runs write the layer cache (mode=max:

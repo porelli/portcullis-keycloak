@@ -71,6 +71,9 @@ the logout gets invalid_grant. The realm's enabled required actions are
 exactly the smoke realm's. The
 log has no error naming portcullis and never the reason.
 
+`signin.py outage` is the smoke step "directory outage" (contract §8.1 "The
+user directory unavailable"), see outage_main.
+
 `signin.py totp` is the smoke step "authenticator codes" (contract §8.1
 "Authenticator-app codes"), see totp_main: the CONFIGURE_TOTP override, the
 code after a password, pc_method=totp, a re-authentication without the code,
@@ -79,6 +82,7 @@ masked in the Actions log and never printed.
 """
 
 import base64
+import hashlib
 import html as html_lib
 import re
 import json
@@ -1376,6 +1380,224 @@ def totp_main():
     sys.exit(1 if failures else 0)
 
 
+# ── the user directory unavailable (contract §8.1) ──
+
+LDAP_BASE = "dc=smoke,dc=test"
+
+
+def glauth_config(people):
+    """glauth's config: the bind account svc and people {name: (uidnumber, password)}; passwords as sha256 only."""
+    def entry(name, uid, pw, group, search):
+        h = hashlib.sha256(pw.encode()).hexdigest()
+        caps = '\n  [[users.capabilities]]\n    action = "search"\n    object = "*"' if search else ""
+        return (f'[[users]]\n  name = "{name}"\n  uidnumber = {uid}\n  primarygroup = {group}\n'
+                f'  mail = "{name}@smoke.test"\n  givenname = "{name.title()}"\n  sn = "Smoke"\n  passsha256 = "{h}"{caps}\n')
+    out = ('[ldap]\n  enabled = true\n  listen = "0.0.0.0:3893"\n[ldaps]\n  enabled = false\n'
+           f'[backend]\n  datastore = "config"\n  baseDN = "{LDAP_BASE}"\n  nameformat = "cn"\n  groupformat = "ou"\n')
+    out += entry("svc", 5001, people["svc"][1], 5501, True)
+    for name, (uid, pw) in people.items():
+        if name != "svc":
+            out += entry(name, uid, pw, 5502, False)
+    out += '[[groups]]\n  name = "svcaccts"\n  gidnumber = 5501\n[[groups]]\n  name = "people"\n  gidnumber = 5502\n'
+    path = os.path.join(os.environ["SMOKE_LDAP_DIR"], "config.cfg")
+    with open(path + ".tmp", "w") as f:
+        f.write(out)
+    os.chmod(path + ".tmp", 0o644)
+    os.replace(path + ".tmp", path)
+
+
+def ldap(action):
+    """The LDAP server up (a fresh container on the config) or down (removed: connections reset, the name gone)."""
+    name = os.environ["SMOKE_LDAP_CONTAINER"]
+    subprocess.run(["docker", "rm", "-f", name], capture_output=True)
+    if action == "up":
+        subprocess.run(["docker", "run", "-d", "--name", name, "--network", os.environ["SMOKE_NET"],
+                        "-v", os.environ["SMOKE_LDAP_DIR"] + ":/config:ro", "--entrypoint", "/app/glauth",
+                        os.environ["GLAUTH_IMAGE"], "-c", "/config/config.cfg"], check=True, capture_output=True)
+        for _ in range(60):
+            logs = subprocess.run(["docker", "logs", name], capture_output=True, text=True)
+            if "LDAP server listening" in logs.stdout + logs.stderr:
+                return
+            time.sleep(1)
+        raise AssertionError("glauth didn't start: " + (logs.stdout + logs.stderr)[-800:])
+
+
+def ldap_federation(token, bind_pw):
+    realm_id, _ = http("GET", f"{KC}/admin/realms/{REALM}", token=token)
+    host = os.environ["SMOKE_LDAP_CONTAINER"]
+    cfg = {"vendor": ["other"], "connectionUrl": [f"ldap://{host}:3893"],
+           "bindDn": [f"cn=svc,ou=svcaccts,ou=users,{LDAP_BASE}"], "bindCredential": [bind_pw], "authType": ["simple"],
+           "usersDn": [f"ou=users,{LDAP_BASE}"], "searchScope": ["2"], "customUserSearchFilter": ["(!(cn=svc))"],
+           "usernameLDAPAttribute": ["cn"], "rdnLDAPAttribute": ["cn"], "uuidLDAPAttribute": ["uidNumber"],
+           "userObjectClasses": ["posixAccount"], "editMode": ["READ_ONLY"], "cachePolicy": ["NO_CACHE"],
+           "removeInvalidUsersEnabled": ["true"], "trustEmail": ["false"], "importEnabled": ["true"],
+           "syncRegistrations": ["false"], "pagination": ["false"], "connectionPooling": ["true"],
+           "connectionTimeout": ["5000"], "readTimeout": ["5000"], "useTruststoreSpi": ["ldapsOnly"],
+           "enabled": ["true"], "priority": ["0"]}
+    http("POST", f"{KC}/admin/realms/{REALM}/components", {
+        "name": "smoke-ldap", "providerId": "ldap", "providerType": "org.keycloak.storage.UserStorageProvider",
+        "parentId": realm_id["id"], "config": cfg}, token=token)
+
+
+def raw(method, url, data):
+    """A form request whose error answers are read too: (status, headers, JSON or None)."""
+    req = urllib.request.Request(url, data=urllib.parse.urlencode(data).encode(), method=method,
+                                 headers={"Content-Type": "application/x-www-form-urlencoded"})
+    try:
+        with urllib.request.urlopen(req) as r:
+            b = r.read()
+            return r.status, r.headers, (json.loads(b) if b else None)
+    except urllib.error.HTTPError as e:
+        b = e.read()
+        try:
+            j = json.loads(b) if b else None
+        except ValueError:
+            j = None
+        return e.code, e.headers, j
+
+
+def refresh(rt):
+    return raw("POST", f"{KC}/realms/{REALM}/protocol/openid-connect/token",
+               {"grant_type": "refresh_token", "client_id": CLIENT, "refresh_token": rt})
+
+
+def outage_main():
+    """`signin.py outage`: the smoke step "the user directory unavailable"
+    (contract §8.1). An LDAP federation like core's (glauth), people alice
+    and bob signed in with their LDAP passwords in four browser contexts,
+    then the LDAP server removed:
+      - a token refresh answers 503 temporarily_unavailable (Retry-After),
+        never invalid_grant; nothing is issued;
+      - an SSO authorize answers the 503 page and keeps KEYCLOAK_IDENTITY;
+      - Keycloak's own revocation still works during it (the revocation
+        endpoint on one session's refresh token: 200, the token refused
+        afterwards) and so does a logout (id_token_hint: that session's SSO
+        gone afterwards);
+      - bob is deleted from the directory meanwhile.
+    With LDAP back: alice's kept SSO cookie signs in without a password,
+    her other refresh token works, bob is refused (invalid_grant, the sign-in
+    page) and his Keycloak copy is gone. The log has the two portcullis
+    WARN lines and no error naming portcullis.
+    """
+    from playwright.sync_api import sync_playwright
+
+    people = {"svc": (5001, secrets.token_urlsafe(18)), "alice": (5002, secrets.token_urlsafe(18)),
+              "bob": (5003, secrets.token_urlsafe(18))}
+    glauth_config(people)
+    ldap("up")
+    write_config(["password", "passkey_synced", "passkey_device", "security_key"], False, templates={})
+    time.sleep(2)
+    token = admin_token()
+    ldap_federation(token, people["svc"][1])
+    server = HTTPServer(("127.0.0.1", 18081), Callback)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+
+    def sign_in(ctx, who):
+        pg = ctx.new_page()
+        before = len(landed)
+        password_sign_in(pg, who, people[who][1])
+        pg.wait_for_url("http://localhost:18081/**", timeout=30000)
+        url = landed_since(before)
+        check(url is not None, f"outage: {who} signs in with the LDAP password")
+        return pg, token_response(code_of(url))
+
+    def sso(pg):
+        """An authorize with the browser's cookies: (landed on the client, the response status)."""
+        before = len(landed)
+        resp = pg.goto(authorize_url())
+        try:
+            pg.wait_for_url("http://localhost:18081/**", timeout=10000)
+        except Exception:  # noqa: BLE001 — stayed on a Keycloak page
+            pass
+        sso.retry_after = resp.headers.get("retry-after") if resp else None
+        return landed_since(before) is not None, (resp.status if resp else None)
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch()
+        ctx_a, ctx_r, ctx_l, ctx_b = (browser.new_context() for _ in range(4))
+        page_a, _ = sign_in(ctx_a, "alice")
+        _, tok_r = sign_in(ctx_r, "alice")
+        page_l, tok_l = sign_in(ctx_l, "alice")
+        page_b, tok_b = sign_in(ctx_b, "bob")
+        before = len(landed)
+        page_a.goto(authorize_url())
+        page_a.wait_for_url("http://localhost:18081/**", timeout=30000)
+        check(landed_since(before) is not None, "outage: before it, SSO signs in")
+        tok_a2 = token_response(code_of(landed_since(before)))
+
+        mark = len(log_lines())
+        ldap("down")
+        st, hdr, body = refresh(tok_a2["refresh_token"])
+        check(st == 503 and (body or {}).get("error") == "temporarily_unavailable" and hdr.get("Retry-After"),
+              f"outage: a refresh answers 503 temporarily_unavailable with Retry-After (got {st} {body})")
+        check("invalid_grant" not in json.dumps(body or {}), "outage: the refresh answer never says invalid_grant")
+        landed_ok, status = sso(page_a)
+        page_text = page_a.content()
+        check(not landed_ok and status == 503 and "temporarily unavailable" in page_text,
+              f"outage: an SSO authorize answers the 503 page (status {status})")
+        # Task 33b final review M3: the page carries Retry-After (the value
+        # CookieAuthenticator sets: DirectoryOutage.RETRY_AFTER).
+        check(sso.retry_after == "30", f"outage: the 503 page carries Retry-After: 30 (got {sso.retry_after!r})")
+        check(any(c["name"] == "KEYCLOAK_IDENTITY" for c in ctx_a.cookies()), "outage: the SSO cookie is kept")
+        st, _, body = refresh(tok_b["refresh_token"])
+        check(st == 503, f"outage: bob's refresh is 503 too (got {st})")
+        # Keycloak's own revocation and logout work during it, while this
+        # provider takes those sessions' refreshes (its supports is true).
+        for name, t in (("the revoked session", tok_r), ("the logged-out session", tok_l)):
+            st, _, _ = refresh(t["refresh_token"])
+            check(st == 503, f"outage: {name}'s refresh is taken by portcullis-directory-outage (got {st})")
+        st, _, _ = raw("POST", f"{KC}/realms/{REALM}/protocol/openid-connect/revoke",
+                       {"client_id": CLIENT, "token": tok_r["refresh_token"], "token_type_hint": "refresh_token"})
+        check(st == 200, f"outage: the revocation endpoint revokes a refresh token (got {st})")
+        resp = page_l.goto(f"{KC}/realms/{REALM}/protocol/openid-connect/logout?"
+                           + urllib.parse.urlencode({"client_id": CLIENT, "id_token_hint": tok_l["id_token"]}))
+        check(resp is not None and resp.status < 400, f"outage: a logout answers (got {resp.status if resp else None})")
+        # The logout's SSO cookie is expired, not kept (its session is being
+        # logged out: DirectoryOutage.session; HA final review).
+        check(not any(c["name"] == "KEYCLOAK_IDENTITY" and c["value"] for c in ctx_l.cookies()),
+              "outage: the logout expires its SSO cookie")
+        # bob is deleted from the directory while it is down; every person's
+        # password, his included, is checked against the log below.
+        passwords = [v[1] for v in people.values()]
+        del people["bob"]
+        glauth_config(people)
+        ldap("up")
+        # Keycloak answers again once it reaches the new server (the JVM
+        # caches the name's failed lookup for a few seconds): alice's
+        # refresh, retried until then, is the first thing that works.
+        for _ in range(60):
+            st, _, body = refresh(tok_a2["refresh_token"])
+            if st != 503:
+                break
+            time.sleep(1)
+        check(st == 200 and (body or {}).get("access_token"), f"outage: after it, alice's refresh works (got {st})")
+        landed_ok, status = sso(page_a)
+        check(landed_ok, f"outage: after it, the kept SSO cookie signs in without a password (status {status})")
+        st, _, body = refresh(tok_r["refresh_token"])
+        check(st == 400 and (body or {}).get("error") == "invalid_grant", f"outage: the token revoked during it stays revoked (got {st} {body})")
+        landed_ok, status = sso(page_l)
+        check(not landed_ok, "outage: the session logged out during it stays logged out (the sign-in page)")
+        st, _, body = refresh(tok_b["refresh_token"])
+        check(st == 400 and (body or {}).get("error") == "invalid_grant", f"outage: bob, deleted meanwhile, is refused at refresh (got {st} {body})")
+        landed_ok, status = sso(page_b)
+        check(not landed_ok, "outage: bob's SSO is refused (the sign-in page)")
+        check(not any(c["name"] == "KEYCLOAK_IDENTITY" and c["value"] for c in ctx_b.cookies()),
+              "outage: bob's SSO cookie expired, as stock")
+        users, _ = http("GET", f"{KC}/admin/realms/{REALM}/users?username=bob&exact=true", token=admin_token())
+        check(users == [], f"outage: bob's Keycloak copy is removed ({len(users or [])} left)")
+        browser.close()
+
+    lines = log_lines()[mark:]
+    check(any("portcullis: SSO answered 503" in l for l in lines), "outage: the log names the SSO 503")
+    check(any("portcullis: token refresh answered 503" in l for l in lines), "outage: the log names the refresh 503")
+    pw_leak = [l for l in lines for pw in passwords if pw in l]
+    check(len(passwords) == 3 and not pw_leak, "outage: no password (svc's, alice's, bob's) in Keycloak's log")
+    bad = [l for l in lines if "portcullis" in l.lower() and re.search(r"\bERROR\b|Exception", l)]
+    check(not bad, "outage: no error naming portcullis in Keycloak's log" + "".join("\n    " + l for l in bad[:10]))
+    print(f"{len(failures)} failure(s)")
+    sys.exit(1 if failures else 0)
+
+
 if __name__ == "__main__":
     if sys.argv[1:] == ["x509"]:
         x509_main()
@@ -1383,5 +1605,7 @@ if __name__ == "__main__":
         impersonation_main()
     elif sys.argv[1:] == ["totp"]:
         totp_main()
+    elif sys.argv[1:] == ["outage"]:
+        outage_main()
     else:
         main()

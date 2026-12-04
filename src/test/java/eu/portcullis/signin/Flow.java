@@ -83,6 +83,8 @@ final class Flow {
     FlowStatus status;
     AuthenticationFlowError error;
     String page;
+    /** The status createErrorPage was given. */
+    Object errorStatus;
     Runnable resetListener;
     UserSessionModel attached;
     AuthenticatorConfigModel authenticatorConfig;
@@ -226,6 +228,7 @@ final class Flow {
                 })
                 .on("createErrorPage", a -> {
                     page = "error";
+                    errorStatus = a.length > 0 ? a[0] : null;
                     return null;
                 })
                 .on("createWebAuthnErrorPage", a -> {

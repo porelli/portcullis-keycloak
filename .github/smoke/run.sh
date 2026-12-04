@@ -22,6 +22,11 @@
 #   run.sh totp     "authenticator codes": the CONFIGURE_TOTP override, a
 #                   code after a password, pc_method=totp, the replay refusal
 #                   (pyotp, .github/smoke/requirements-totp.txt)
+#   run.sh outage   "the user directory unavailable" (contract §8.1): an LDAP
+#                   server (GLAUTH_IMAGE, pinned; signin.py writes its config
+#                   and starts / stops it) on a network of its own with
+#                   Keycloak; the realm gets an LDAP federation like core's
+#                   (NO_CACHE, READ_ONLY, removeInvalidUsers, 5 s timeouts)
 #
 # Every mode starts Keycloak with --features-disabled=impersonation, as core
 # does (contract §8 "Stock impersonation off").
@@ -41,7 +46,12 @@ export HUB_DATA KC_CONTAINER=${SMOKE_KC_CONTAINER:-kc-signin-smoke} KC_URL=http:
 KC_BOOTSTRAP_ADMIN_PASSWORD=$(openssl rand -hex 24)
 export KC_BOOTSTRAP_ADMIN_PASSWORD KC_BOOTSTRAP_ADMIN_USERNAME=smoke
 PKI=""
-cleanup() { [ -n "${SMOKE_KEEP:-}" ] && return; docker rm -f "$KC_CONTAINER" >/dev/null 2>&1 || true; rm -rf "$HUB_DATA" ${PKI:+"$PKI"}; }
+cleanup() {
+  [ -n "${SMOKE_KEEP:-}" ] && return
+  docker rm -f "$KC_CONTAINER" ${SMOKE_LDAP_CONTAINER:+"$SMOKE_LDAP_CONTAINER"} >/dev/null 2>&1 || true
+  [ -z "${SMOKE_NET:-}" ] || docker network rm "$SMOKE_NET" >/dev/null 2>&1 || true
+  rm -rf "$HUB_DATA" ${PKI:+"$PKI"} ${SMOKE_LDAP_DIR:+"$SMOKE_LDAP_DIR"}
+}
 trap cleanup EXIT
 
 # A CA in dir $1: key, self-signed (no $3) or signed by CA dir $3, subject $2.
@@ -122,6 +132,14 @@ elif [ "$MODE" = totp ]; then
   export PORTCULLIS_SIGNIN_URL=http://localhost:18081/signin
   extra=(-e PORTCULLIS_SIGNIN_URL)
   kc_args=()
+elif [ "$MODE" = outage ]; then
+  export SMOKE_NET=smoke-outage-$$ SMOKE_LDAP_CONTAINER=smoke-ldap-$$ SMOKE_LDAP_DIR
+  export GLAUTH_IMAGE=${GLAUTH_IMAGE:-docker.io/glauth/glauth:v2.5.5@sha256:075172abb6bbb675994c426c9f0eddd010cabb3a93dd44c45956e1bb206c5590}
+  SMOKE_LDAP_DIR=$(mktemp -d)
+  chmod 755 "$SMOKE_LDAP_DIR"
+  docker network create "$SMOKE_NET" >/dev/null
+  extra=(--network "$SMOKE_NET")
+  kc_args=(--log-level=INFO,org.keycloak.authentication:debug,eu.portcullis.signin.DirectoryOutage:debug,eu.portcullis.signin.DirectoryOutageCookies:debug)
 elif [ "$MODE" = impersonation ]; then
   export PORTCULLIS_PORTAL_URL=http://localhost:18081/portal/ PORTCULLIS_SIGNIN_URL=http://localhost:18081/signin
   extra=(-e PORTCULLIS_PORTAL_URL -e PORTCULLIS_SIGNIN_URL)
@@ -148,12 +166,12 @@ if ! curl -fsS -o /dev/null "$KC_URL/realms/portcullis/.well-known/openid-config
   exit 1
 fi
 rc=0
-if [ "$MODE" = x509 ] || [ "$MODE" = impersonation ] || [ "$MODE" = totp ]; then
+if [ "$MODE" = x509 ] || [ "$MODE" = impersonation ] || [ "$MODE" = totp ] || [ "$MODE" = outage ]; then
   "$PYTHON" "$here/signin.py" "$MODE" || rc=$?
 else
   "$PYTHON" "$here/signin.py" || rc=$?
 fi
 if [ "$rc" != 0 ] && [ -z "${SMOKE_KEEP:-}" ]; then
-  docker logs "$KC_CONTAINER" 2>&1 | grep -E "portcullis|ERROR|WARN|Selections when trying|invoke authenticator|x509|X509|certificate|impersonat" | tail -150
+  docker logs "$KC_CONTAINER" 2>&1 | grep -E "portcullis|ERROR|WARN|ldap|LDAP|Selections when trying|invoke authenticator|x509|X509|certificate|impersonat" | tail -150
 fi
 exit "$rc"

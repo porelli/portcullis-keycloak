@@ -21,6 +21,14 @@ class CookieAuthenticatorTest {
         /** What the stock code answers (true: signs in with the cookie; false: attempted, e.g. an acr step-up). */
         boolean stockSignsIn = true;
         final java.util.List<String> loggedOut = new java.util.ArrayList<>();
+        /** The user directory can't be read (DirectoryOutage). */
+        boolean down;
+        boolean cookieAsked;
+
+        @Override
+        protected boolean directoryDown(AuthenticationFlowContext context) {
+            return down;
+        }
 
         Under(SigninConfig cfg, UserSessionModel sso) {
             super(() -> cfg);
@@ -47,6 +55,7 @@ class CookieAuthenticatorTest {
 
         @Override
         protected AuthenticationManager.AuthResult cookie(AuthenticationFlowContext context) {
+            cookieAsked = true;
             return sso == null ? null : new AuthenticationManager.AuthResult(sso.getUser(), sso, null, null);
         }
 
@@ -238,5 +247,45 @@ class CookieAuthenticatorTest {
         assertNull(f.page);
         assertFalse(a.stockRan);
         assertNull(f.user, "never a sign-in as the person");
+    }
+
+    /**
+     * A user directory outage: the 503 page, the SSO cookie kept — neither
+     * the stock check (which would take the user as disabled and expire the
+     * cookie) nor the impersonation guard runs, nobody is signed in.
+     */
+    @Test
+    void directoryOutageKeepsTheCookieAndAnswers503() {
+        for (String pc : new String[] {null, "security_key"}) {
+            Flow f = new Flow();
+            Flow.Person alice = f.person("u-alice", "alice");
+            if (pc != null) {
+                f.clientNotes.put(PcMethod.CLIENT_NOTE, pc);
+            }
+            Under a = new Under(Configs.plain(), f.userSession(alice, "spk"));
+            a.down = true;
+            a.authenticate(f.context);
+            assertEquals(FlowStatus.FORCE_CHALLENGE, f.status, "pc_method " + pc);
+            assertEquals("error", f.page);
+            assertEquals(jakarta.ws.rs.core.Response.Status.SERVICE_UNAVAILABLE, f.errorStatus);
+            assertTrue(f.formErrors.contains(DirectoryOutage.MESSAGE), f.formErrors.toString());
+            assertFalse(a.stockRan, "the stock check would expire the cookie");
+            assertFalse(a.cookieAsked, "the identity cookie isn't checked (authenticateIdentityCookie expires it)");
+            assertNull(f.attached, "nobody signs in");
+            assertNull(f.user);
+            assertNull(f.authNotes.get(CookieAuthenticator.SSO_NOTE));
+        }
+    }
+
+    /** The directory answering: the stock code decides (a deleted user's cookie is refused and expired there). */
+    @Test
+    void directoryAnsweringRunsTheStockCheck() {
+        Flow f = new Flow();
+        Flow.Person alice = f.person("u-alice", "alice");
+        Under a = new Under(Configs.plain(), f.userSession(alice, "spk"));
+        a.authenticate(f.context);
+        assertTrue(a.stockRan);
+        assertEquals(FlowStatus.SUCCESS, f.status);
+        assertTrue(f.formErrors.isEmpty());
     }
 }

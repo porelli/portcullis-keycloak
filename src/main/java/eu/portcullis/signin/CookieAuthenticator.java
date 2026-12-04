@@ -1,9 +1,11 @@
 package eu.portcullis.signin;
 
+import jakarta.ws.rs.core.Response;
 import java.time.Instant;
 import java.util.Optional;
 import java.util.function.Function;
 import java.util.function.Supplier;
+import org.jboss.logging.Logger;
 import org.keycloak.authentication.AuthenticationFlowContext;
 import org.keycloak.authentication.AuthenticatorUtil;
 import org.keycloak.authentication.FlowStatus;
@@ -38,10 +40,20 @@ import org.keycloak.sessions.AuthenticationSessionModel;
  * alone (the stock code, which must succeed — anything else is refused);
  * refused or ended, the impersonating page goes out with
  * {@code forceChallenge} and nothing else runs.
+ *
+ * <p>Before anything else, a user directory outage ({@link DirectoryOutage}):
+ * when the identity cookie is valid and its user session live but its user
+ * can't be read from the directory, the stock code would take the user as
+ * disabled and expire the cookie (a sign-out for good). Instead the
+ * "temporarily unavailable" page goes out (503, {@code Retry-After}, with
+ * {@code forceChallenge}): the cookie and the session are kept, nobody signs
+ * in, and the next try after the outage is the normal SSO check.
  */
 public class CookieAuthenticator extends org.keycloak.authentication.authenticators.browser.CookieAuthenticator {
     /** The authentication note: this authentication used an SSO session. */
     public static final String SSO_NOTE = "portcullis.sso";
+
+    private static final Logger LOG = Logger.getLogger(CookieAuthenticator.class);
 
     private final Supplier<SigninConfig> config;
     private final Supplier<ImpersonationFile> impersonations;
@@ -62,6 +74,15 @@ public class CookieAuthenticator extends org.keycloak.authentication.authenticat
 
     @Override
     public void authenticate(AuthenticationFlowContext context) {
+        if (directoryDown(context)) {
+            LOG.warn("portcullis: SSO answered 503: the user directory is unavailable (the SSO cookie is kept)");
+            Response page = context.form().setError(DirectoryOutage.MESSAGE).createErrorPage(Response.Status.SERVICE_UNAVAILABLE);
+            if (page != null) {
+                page = Response.fromResponse(page).header("Retry-After", DirectoryOutage.RETRY_AFTER).build();
+            }
+            context.forceChallenge(page);
+            return;
+        }
         AuthenticationManager.AuthResult[] seen = new AuthenticationManager.AuthResult[1];
         ImpersonationGuard.Ops ops = new ImpersonationGuard.Ops() {
             @Override
@@ -120,6 +141,11 @@ public class CookieAuthenticator extends org.keycloak.authentication.authenticat
         context.setUser(sso.user());
         AuthenticatorUtils.updateCompletedExecutions(authSession, sso.session(), context.getExecution().getId());
         context.attempted();
+    }
+
+    /** The identity cookie's session is live but its user's directory can't be read. */
+    protected boolean directoryDown(AuthenticationFlowContext context) {
+        return DirectoryOutage.cookie(context.getSession(), context.getRealm());
     }
 
     /** The stock authenticator; the note when the cookie signed in. */
