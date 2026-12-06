@@ -33,7 +33,18 @@ val freemarker = "2.3.35"         // keycloak-parent 26.8.1 freemarker.version
 val httpclient = "4.5.14"         // quarkus-bom 3.40.1
 val httpcore = "4.4.16"           // quarkus-bom 3.40.1
 
+// The LDAP reply watch (contract §8.1, HA follow-ups 4, item 2): JDK only,
+// its own jar on the JVM's boot class path (the Dockerfile's
+// JDK_JAVA_OPTIONS), never in providers/.
+val ldapwatch: SourceSet = sourceSets.create("ldapwatch")
+
+tasks.register<Jar>("ldapwatchJar") {
+    archiveFileName = "portcullis-ldap-watch.jar"
+    from(ldapwatch.output)
+}
+
 dependencies {
+    testImplementation(ldapwatch.output)
     for (a in listOf(
         "keycloak-server-spi",
         "keycloak-server-spi-private",
