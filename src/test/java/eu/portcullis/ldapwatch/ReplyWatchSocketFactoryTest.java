@@ -31,16 +31,28 @@ import org.junit.jupiter.api.Test;
  */
 class ReplyWatchSocketFactoryTest {
     private long savedDeadline;
+    private java.util.Set<String> savedEndpoints;
 
     @BeforeEach
     void shortDeadline() {
         savedDeadline = ReplyWatchSocketFactory.deadlineMillis;
+        savedEndpoints = ReplyWatchSocketFactory.plainEndpoints;
         ReplyWatchSocketFactory.deadlineMillis = 500;
     }
 
     @AfterEach
     void restore() {
         ReplyWatchSocketFactory.deadlineMillis = savedDeadline;
+        ReplyWatchSocketFactory.plainEndpoints = savedEndpoints;
+    }
+
+    /** The test servers stand for Portcullis's LLDAP (the plain endpoints). */
+    private static void portcullisLdap(SilentServer... srv) {
+        StringBuilder b = new StringBuilder();
+        for (SilentServer x : srv) {
+            b.append("127.0.0.1:").append(x.port()).append(',');
+        }
+        ReplyWatchSocketFactory.plainEndpoints = ReplyWatchSocketFactory.endpoints(b.toString());
     }
 
     /**
@@ -131,6 +143,7 @@ class ReplyWatchSocketFactoryTest {
 
     private static int pooledAfterTimeout(String factory) throws Exception {
         try (SilentServer srv = new SilentServer(false, true, false)) {
+            portcullisLdap(srv);
             Hashtable<String, Object> env = env(srv.port(), factory);
             timedOutLookup(env);
             Thread.sleep(1500); // past the deadline (500 ms) and a scan
@@ -156,6 +169,7 @@ class ReplyWatchSocketFactoryTest {
     void poolingStaysOn() throws Exception {
         // Live lookups through the factory share one pooled connection.
         try (SilentServer srv = new SilentServer(false, true, true)) {
+            portcullisLdap(srv);
             Hashtable<String, Object> env = env(srv.port(), ReplyWatchSocketFactory.class.getName());
             for (int i = 0; i < 3; i++) {
                 InitialDirContext ctx = new InitialDirContext(env);
@@ -173,6 +187,7 @@ class ReplyWatchSocketFactoryTest {
     @Test
     void liveAndIdleConnectionsAreLeftAlone() throws Exception {
         try (SilentServer echo = new SilentServer(true); SilentServer silent = new SilentServer(false)) {
+            portcullisLdap(echo, silent);
             Socket live = ReplyWatchSocketFactory.getDefault().createSocket("127.0.0.1", echo.port());
             Socket idle = ReplyWatchSocketFactory.getDefault().createSocket("127.0.0.1", silent.port());
             Socket dead = ReplyWatchSocketFactory.getDefault().createSocket("127.0.0.1", silent.port());
@@ -190,6 +205,94 @@ class ReplyWatchSocketFactoryTest {
             live.close();
             idle.close();
         }
+    }
+
+    /** A server that records the first byte each connection sends. */
+    static final class FirstByte implements AutoCloseable {
+        final ServerSocket ss = new ServerSocket(0, 50, InetAddress.getLoopbackAddress());
+        final java.util.concurrent.LinkedBlockingQueue<Integer> first = new java.util.concurrent.LinkedBlockingQueue<>();
+
+        FirstByte() throws IOException {
+            Thread t = new Thread(() -> {
+                while (!ss.isClosed()) {
+                    try (Socket c = ss.accept()) {
+                        first.add(c.getInputStream().read());
+                    } catch (IOException e) {
+                        return;
+                    }
+                }
+            });
+            t.setDaemon(true);
+            t.start();
+        }
+
+        int port() {
+            return ss.getLocalPort();
+        }
+
+        @Override
+        public void close() throws IOException {
+            ss.close();
+        }
+    }
+
+    // Security review: any endpoint but Portcullis's LLDAP keeps TLS (an
+    // ldaps federation without Keycloak's truststore factory must never go
+    // plain), with LDAPS endpoint identification; only the listed endpoint
+    // is plain.
+    @Test
+    void otherEndpointsGetTlsWithHostCheck() throws Exception {
+        try (FirstByte srv = new FirstByte()) {
+            Socket s = ReplyWatchSocketFactory.getDefault().createSocket("127.0.0.1", srv.port());
+            try {
+                assertTrue(s instanceof javax.net.ssl.SSLSocket, "a plain socket for an endpoint that isn't Portcullis's LLDAP");
+                assertEquals("LDAPS", ((javax.net.ssl.SSLSocket) s).getSSLParameters().getEndpointIdentificationAlgorithm());
+                assertFalse(s instanceof ReplyWatchSocketFactory.WatchedSocket);
+                Thread hs = new Thread(() -> {
+                    try {
+                        ((javax.net.ssl.SSLSocket) s).startHandshake();
+                    } catch (IOException ignored) {
+                        // the server speaks no TLS
+                    }
+                });
+                hs.setDaemon(true);
+                hs.start();
+                assertEquals(0x16, srv.first.poll(5, java.util.concurrent.TimeUnit.SECONDS), "no TLS ClientHello first");
+            } finally {
+                s.close();
+            }
+            Socket byAddr = ReplyWatchSocketFactory.getDefault().createSocket(InetAddress.getLoopbackAddress(), srv.port());
+            assertTrue(byAddr instanceof javax.net.ssl.SSLSocket, "by address: plain");
+            byAddr.close();
+        }
+    }
+
+    @Test
+    void ldapsThroughJndiKeepsTls() throws Exception {
+        // ldaps:// with this factory named (jndi.properties) and no other:
+        // the first bytes on the wire are a TLS handshake, never LDAP's.
+        try (FirstByte srv = new FirstByte()) {
+            Hashtable<String, Object> env = env(srv.port(), ReplyWatchSocketFactory.class.getName());
+            env.put(Context.PROVIDER_URL, "ldaps://127.0.0.1:" + srv.port());
+            env.put(Context.SECURITY_AUTHENTICATION, "simple");
+            env.put(Context.SECURITY_PRINCIPAL, "uid=admin,ou=people,dc=x");
+            env.put(Context.SECURITY_CREDENTIALS, "not-sent-in-clear");
+            assertThrows(NamingException.class, () -> new InitialDirContext(env));
+            assertEquals(0x16, srv.first.poll(5, java.util.concurrent.TimeUnit.SECONDS), "ldaps went out without TLS");
+        }
+    }
+
+    @Test
+    void onlyThePortcullisEndpointIsPlain() throws Exception {
+        assertEquals(java.util.Set.of("lldap:3890"), ReplyWatchSocketFactory.endpoints("lldap:3890"));
+        ReplyWatchSocketFactory.plainEndpoints = ReplyWatchSocketFactory.endpoints("lldap:3890");
+        assertTrue(ReplyWatchSocketFactory.plain("lldap", 3890));
+        assertTrue(ReplyWatchSocketFactory.plain("LLDAP", 3890));
+        assertFalse(ReplyWatchSocketFactory.plain("lldap", 6360));
+        assertFalse(ReplyWatchSocketFactory.plain("ldap.example.org", 3890));
+        assertFalse(ReplyWatchSocketFactory.plain(null, 3890));
+        assertThrows(java.net.SocketException.class, () -> ReplyWatchSocketFactory.getDefault().createSocket(),
+                "an unconnected socket decides nothing: refused, JNDI asks for a connected one");
     }
 
     @Test

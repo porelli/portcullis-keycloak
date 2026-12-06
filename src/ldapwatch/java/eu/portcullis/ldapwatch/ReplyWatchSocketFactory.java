@@ -9,13 +9,21 @@ import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.net.SocketAddress;
+import java.net.SocketException;
+import java.security.NoSuchAlgorithmException;
+import java.util.Arrays;
 import java.util.Comparator;
+import java.util.Locale;
 import java.util.Set;
+import java.util.stream.Collectors;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import javax.net.SocketFactory;
+import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLParameters;
+import javax.net.ssl.SSLSocket;
 
 /**
  * The socket factory of Keycloak's LDAP connections (contract §8.1, HA
@@ -33,9 +41,24 @@ import javax.net.SocketFactory;
  * reader thread sees the socket closed and JNDI drops it from the pool; the
  * next lookup connects through the Service to a live pod.
  *
+ * <p>Scoped to Portcullis's own federation, and never a plain socket where
+ * TLS may have been meant. JNDI takes the factory from the boot jar's
+ * jndi.properties for every LDAP context that names none (Keycloak 26.8.1
+ * has no per-federation setting: its LDAPConfig hardcodes the context
+ * factory and passes no extra environment), and it doesn't tell a factory
+ * whether the URL was ldap:// or ldaps://. So only the endpoints in
+ * {@code portcullis.ldap.watch.endpoints} (default {@code lldap:3890}:
+ * LLDAP's plain LDAP port on the stack's own network, the federation core's
+ * realm export and `keycloak configure` pin as ldap://lldap:3890) get a
+ * plain, watched socket; every other endpoint gets TLS (the JVM's default
+ * SSLContext, endpoint identification LDAPS — JNDI handshakes and checks
+ * the host itself on an SSLSocket): fail closed, an ldaps federation keeps
+ * TLS, a plain ldap:// one to another server fails rather than send its
+ * bind in clear. An ldaps federation with Keycloak's truststore (its
+ * default) names Keycloak's own factory and never reaches this one.
+ *
  * <p>Conservative: any byte read clears the wait (a live server is never
- * cut), an idle connection is never touched, and only plain sockets are
- * made (an ldaps federation names its own factory). A Comparator, as JNDI
+ * cut), an idle connection is never touched. A Comparator, as JNDI
  * requires of a custom factory before it pools its connections
  * (LdapPoolManager.isPoolingAllowed): pooling stays on (contract §8.1,
  * ruling A2: off costs about 460 ms per sign-in).
@@ -45,9 +68,23 @@ public final class ReplyWatchSocketFactory extends SocketFactory implements Comp
     static volatile long deadlineMillis = Long.getLong("portcullis.ldap.replyDeadlineMs", 6000L);
     static volatile long scanMillis = 250L;
 
+    /** The connect timeout of the sockets made here (Keycloak's LDAP 5 s). */
+    static volatile int connectMillis = Integer.getInteger("portcullis.ldap.connectTimeoutMs", 5000);
+    /** The only endpoints (host:port, lower case) that get a plain socket. */
+    static volatile Set<String> plainEndpoints = endpoints(System.getProperty("portcullis.ldap.watch.endpoints", "lldap:3890"));
+
     static final Set<WatchedSocket> LIVE = ConcurrentHashMap.newKeySet();
     private static final ReplyWatchSocketFactory DEFAULT = new ReplyWatchSocketFactory();
     private static volatile ScheduledExecutorService watcher;
+
+    static Set<String> endpoints(String list) {
+        return Arrays.stream(list.split(",")).map(String::trim).filter(e -> !e.isEmpty())
+                .map(e -> e.toLowerCase(Locale.ROOT)).collect(Collectors.toUnmodifiableSet());
+    }
+
+    static boolean plain(String host, int port) {
+        return host != null && plainEndpoints.contains(host.toLowerCase(Locale.ROOT) + ":" + port);
+    }
 
     /** JNDI's entry point (com.sun.jndi.ldap.Connection: getDefault()). */
     public static SocketFactory getDefault() {
@@ -96,38 +133,70 @@ public final class ReplyWatchSocketFactory extends SocketFactory implements Comp
         return String.valueOf(a).compareTo(String.valueOf(b));
     }
 
+    /**
+     * Refused: JNDI then asks for a connected socket with the host it was
+     * given (the decision plain / TLS needs it before the socket exists).
+     */
     @Override
-    public Socket createSocket() {
-        return new WatchedSocket();
+    public Socket createSocket() throws SocketException {
+        throw new SocketException("connected sockets only (the endpoint decides plain or TLS)");
     }
 
     @Override
     public Socket createSocket(String host, int port) throws IOException {
-        return connected(new InetSocketAddress(host, port), null);
+        return plain(host, port) ? watched(new InetSocketAddress(host, port), null) : tls(host, port, null);
     }
 
     @Override
     public Socket createSocket(String host, int port, InetAddress localHost, int localPort) throws IOException {
-        return connected(new InetSocketAddress(host, port), new InetSocketAddress(localHost, localPort));
+        InetSocketAddress local = new InetSocketAddress(localHost, localPort);
+        return plain(host, port) ? watched(new InetSocketAddress(host, port), local) : tls(host, port, local);
     }
 
+    /** By address (no host name to match): TLS. */
     @Override
     public Socket createSocket(InetAddress host, int port) throws IOException {
-        return connected(new InetSocketAddress(host, port), null);
+        return tls(host.getHostAddress(), port, null);
     }
 
     @Override
     public Socket createSocket(InetAddress address, int port, InetAddress localAddress, int localPort) throws IOException {
-        return connected(new InetSocketAddress(address, port), new InetSocketAddress(localAddress, localPort));
+        return tls(address.getHostAddress(), port, new InetSocketAddress(localAddress, localPort));
     }
 
-    private static Socket connected(SocketAddress to, SocketAddress local) throws IOException {
+    private static Socket watched(InetSocketAddress to, SocketAddress local) throws IOException {
         WatchedSocket s = new WatchedSocket();
         try {
             if (local != null) {
                 s.bind(local);
             }
-            s.connect(to);
+            s.connect(to, connectMillis);
+        } catch (IOException e) {
+            s.close();
+            throw e;
+        }
+        return s;
+    }
+
+    /**
+     * A TLS socket from the JVM's default SSLContext, connected, endpoint
+     * identification LDAPS (JNDI's own for ldaps; it handshakes it).
+     */
+    static SSLSocket tls(String host, int port, SocketAddress local) throws IOException {
+        SSLSocket s;
+        try {
+            s = (SSLSocket) SSLContext.getDefault().getSocketFactory().createSocket();
+        } catch (NoSuchAlgorithmException e) {
+            throw new IOException("no TLS for " + host + ":" + port, e);
+        }
+        try {
+            SSLParameters p = s.getSSLParameters();
+            p.setEndpointIdentificationAlgorithm("LDAPS");
+            s.setSSLParameters(p);
+            if (local != null) {
+                s.bind(local);
+            }
+            s.connect(new InetSocketAddress(host, port), connectMillis);
         } catch (IOException e) {
             s.close();
             throw e;
