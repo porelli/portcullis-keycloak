@@ -164,18 +164,52 @@ public final class ReplyWatchSocketFactory extends SocketFactory implements Comp
         return tls(address.getHostAddress(), port, new InetSocketAddress(localAddress, localPort));
     }
 
+    /** One connect attempt's bound, within connectMillis (1 s). */
+    static volatile int attemptMillis = 1000;
+    /** Connect attempts made (tests). */
+    static final java.util.concurrent.atomic.AtomicLong ATTEMPTS = new java.util.concurrent.atomic.AtomicLong();
+
+    /**
+     * Connected to Portcullis's LLDAP, retried within connectMillis in
+     * attempts of attemptMillis (HA follow-ups 4, VM run 47611206565: after
+     * an LLDAP pod's node went away, until Kubernetes took it out of the
+     * Service (~40 s), a new connection through the Service could land on
+     * it and wait Keycloak's whole 5 s connect timeout; each attempt is a
+     * new connection the Service balances again, so the next one most
+     * likely reaches the live pod; in-cluster connects take milliseconds).
+     */
     private static Socket watched(InetSocketAddress to, SocketAddress local) throws IOException {
-        WatchedSocket s = new WatchedSocket();
-        try {
-            if (local != null) {
-                s.bind(local);
+        long end = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(connectMillis);
+        IOException last = null;
+        while (true) {
+            long left = TimeUnit.NANOSECONDS.toMillis(end - System.nanoTime());
+            if (left <= 0) {
+                throw last != null ? last : new java.net.SocketTimeoutException("connect timed out");
             }
-            s.connect(to, connectMillis);
-        } catch (IOException e) {
-            s.close();
-            throw e;
+            WatchedSocket s = new WatchedSocket();
+            ATTEMPTS.incrementAndGet();
+            long t0 = System.nanoTime();
+            try {
+                if (local != null) {
+                    s.bind(local);
+                }
+                s.connect(new InetSocketAddress(to.getHostString(), to.getPort()), (int) Math.max(1, Math.min(attemptMillis, left)));
+                return s;
+            } catch (IOException e) {
+                s.close();
+                last = e;
+                // A fast failure (refused, unreachable): a short pause first.
+                long took = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - t0);
+                if (took < 100) {
+                    try {
+                        Thread.sleep(100 - took);
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                        throw e;
+                    }
+                }
+            }
         }
-        return s;
     }
 
     /**

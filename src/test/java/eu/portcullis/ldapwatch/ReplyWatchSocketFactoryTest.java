@@ -283,6 +283,38 @@ class ReplyWatchSocketFactoryTest {
     }
 
     @Test
+    void connectRetriedWithinTheBudget() throws Exception {
+        // A dead endpoint: every attempt fails; several within the budget,
+        // then the failure.
+        int savedConnect = ReplyWatchSocketFactory.connectMillis, savedAttempt = ReplyWatchSocketFactory.attemptMillis;
+        try {
+            ReplyWatchSocketFactory.connectMillis = 1500;
+            ReplyWatchSocketFactory.attemptMillis = 300;
+            ServerSocket closed = new ServerSocket(0, 1, InetAddress.getLoopbackAddress());
+            int port = closed.getLocalPort();
+            closed.close(); // refused from now on
+            ReplyWatchSocketFactory.plainEndpoints = ReplyWatchSocketFactory.endpoints("127.0.0.1:" + port);
+            long a0 = ReplyWatchSocketFactory.ATTEMPTS.get();
+            long t0 = System.nanoTime();
+            assertThrows(IOException.class, () -> ReplyWatchSocketFactory.getDefault().createSocket("127.0.0.1", port));
+            long ms = (System.nanoTime() - t0) / 1_000_000;
+            long n = ReplyWatchSocketFactory.ATTEMPTS.get() - a0;
+            assertTrue(n >= 3, "attempts: " + n);
+            assertTrue(ms >= 1200 && ms < 3000, "gave up after " + ms + " ms (want about the budget)");
+            // A live one: the first attempt.
+            try (SilentServer live = new SilentServer(false)) {
+                portcullisLdap(live);
+                long a1 = ReplyWatchSocketFactory.ATTEMPTS.get();
+                ReplyWatchSocketFactory.getDefault().createSocket("127.0.0.1", live.port()).close();
+                assertEquals(1, ReplyWatchSocketFactory.ATTEMPTS.get() - a1);
+            }
+        } finally {
+            ReplyWatchSocketFactory.connectMillis = savedConnect;
+            ReplyWatchSocketFactory.attemptMillis = savedAttempt;
+        }
+    }
+
+    @Test
     void onlyThePortcullisEndpointIsPlain() throws Exception {
         assertEquals(java.util.Set.of("lldap:3890"), ReplyWatchSocketFactory.endpoints("lldap:3890"));
         ReplyWatchSocketFactory.plainEndpoints = ReplyWatchSocketFactory.endpoints("lldap:3890");
