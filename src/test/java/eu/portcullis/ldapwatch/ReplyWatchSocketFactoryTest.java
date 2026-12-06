@@ -64,6 +64,9 @@ class ReplyWatchSocketFactoryTest {
     static final class SilentServer implements AutoCloseable {
         final ServerSocket ss = new ServerSocket(0, 50, InetAddress.getLoopbackAddress());
         final AtomicInteger accepted = new AtomicInteger();
+        final AtomicInteger probes = new AtomicInteger();
+        /** Connections made so far stop answering (their peer gone); new ones answer. */
+        final java.util.List<java.util.concurrent.atomic.AtomicBoolean> frozen = new java.util.concurrent.CopyOnWriteArrayList<>();
 
         SilentServer(boolean echo) throws IOException {
             this(echo, false, false);
@@ -75,19 +78,31 @@ class ReplyWatchSocketFactoryTest {
                     try {
                         Socket c = ss.accept();
                         accepted.incrementAndGet();
+                        java.util.concurrent.atomic.AtomicBoolean ice = new java.util.concurrent.atomic.AtomicBoolean();
+                        frozen.add(ice);
                         Thread r = new Thread(() -> {
                             try (c; InputStream in = c.getInputStream(); OutputStream out = c.getOutputStream()) {
                                 byte[] b = new byte[4096];
                                 int n;
                                 boolean bound = false;
                                 while ((n = in.read(b)) > 0) {
-                                    if (ldap && n > 5 && b[0] == 0x30 && (b[1] & 0x80) == 0 && b[2] == 0x02 && b[3] == 0x01) {
-                                        // LDAPMessage { messageID, BindResponse / SearchResultDone { success, "", "" } }
-                                        int op = b[5] & 0xff;
+                                    if (ice.get()) {
+                                        continue;
+                                    }
+                                    // LDAPMessage { messageID (1-4 bytes), op }: answer a bind, and
+                                    // (answer set, once bound) a search with SearchResultDone.
+                                    if (ldap && n > 5 && b[0] == 0x30 && (b[1] & 0x80) == 0 && b[2] == 0x02 && b[3] >= 1 && b[3] <= 4) {
+                                        int idLen = b[3];
+                                        int op = b[4 + idLen] & 0xff;
+                                        if (idLen == 4 && b[4] == 0x7f) {
+                                            probes.incrementAndGet();
+                                        }
                                         if (op == 0x60 || (op == 0x63 && answer && bound)) {
-                                            out.write(new byte[] {0x30, 0x0c, 0x02, 0x01, b[4], (byte) (op == 0x60 ? 0x61 : 0x65),
-                                                0x07, 0x0a, 0x01, 0x00, 0x04, 0x00, 0x04, 0x00});
-                                            out.flush();
+                                            OutputStream o = out;
+                                            o.write(new byte[] {0x30, (byte) (9 + 2 + idLen), 0x02, (byte) idLen});
+                                            o.write(b, 4, idLen);
+                                            o.write(new byte[] {(byte) (op == 0x60 ? 0x61 : 0x65), 0x07, 0x0a, 0x01, 0x00, 0x04, 0x00, 0x04, 0x00});
+                                            o.flush();
                                             bound = true;
                                         }
                                     } else if (echo) {
@@ -107,6 +122,12 @@ class ReplyWatchSocketFactoryTest {
             });
             t.setDaemon(true);
             t.start();
+        }
+
+        void freezeAll() {
+            for (java.util.concurrent.atomic.AtomicBoolean f : frozen) {
+                f.set(true);
+            }
         }
 
         int port() {
@@ -279,6 +300,40 @@ class ReplyWatchSocketFactoryTest {
             env.put(Context.SECURITY_CREDENTIALS, "not-sent-in-clear");
             assertThrows(NamingException.class, () -> new InitialDirContext(env));
             assertEquals(0x16, srv.first.poll(5, java.util.concurrent.TimeUnit.SECONDS), "ldaps went out without TLS");
+        }
+    }
+
+    private static void lookup(Hashtable<String, Object> env) throws NamingException {
+        InitialDirContext ctx = new InitialDirContext(env);
+        try {
+            ctx.search("ou=people,dc=x", "(uid=a)", new SearchControls()).close();
+        } finally {
+            ctx.close();
+        }
+    }
+
+    @Test
+    void idleProbeDropsADeadPooledConnectionBeforeUse() throws Exception {
+        long savedIdle = ReplyWatchSocketFactory.probeIdleMillis, savedProbe = ReplyWatchSocketFactory.probeDeadlineMillis;
+        ReplyWatchSocketFactory.probeIdleMillis = 300;
+        ReplyWatchSocketFactory.probeDeadlineMillis = 300;
+        ReplyWatchSocketFactory.deadlineMillis = 5000;
+        try (SilentServer srv = new SilentServer(false, true, true)) {
+            portcullisLdap(srv);
+            Hashtable<String, Object> env = env(srv.port(), ReplyWatchSocketFactory.class.getName());
+            env.put("com.sun.jndi.ldap.read.timeout", "2000");
+            lookup(env);
+            Thread.sleep(1200); // idle: probed and answered, kept
+            assertTrue(srv.probes.get() >= 1, "an idle connection was never probed");
+            lookup(env);
+            assertEquals(1, srv.accepted.get(), "a connection that answers its probes was dropped");
+            srv.freezeAll(); // the peer is gone
+            Thread.sleep(1500); // probed, no answer: closed
+            lookup(env); // a new connection: no failure
+            assertEquals(2, srv.accepted.get());
+        } finally {
+            ReplyWatchSocketFactory.probeIdleMillis = savedIdle;
+            ReplyWatchSocketFactory.probeDeadlineMillis = savedProbe;
         }
     }
 

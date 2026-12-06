@@ -106,19 +106,39 @@ public final class ReplyWatchSocketFactory extends SocketFactory implements Comp
         System.err.println("portcullis: LDAP connections without a reply in " + deadlineMillis + " ms are closed (out of the pool)");
     }
 
+    /**
+     * An idle connection (no byte either way for probeIdleMillis, a reply
+     * seen before) is asked a root DSE read with a message id JNDI never
+     * uses (2^31 - 1): its reader drops answers to ids it didn't send, so
+     * the probe is invisible to Keycloak, and a pooled connection whose
+     * server went away is closed probeDeadlineMillis later, before a lookup
+     * takes it (only a lookup already on it still waits; HA follow-ups 4,
+     * VM run 47611206565: one failed sign-in per Keycloak replica holding a
+     * connection to the LLDAP pod of a rebooted node).
+     */
+    static volatile long probeIdleMillis = Long.getLong("portcullis.ldap.probeIdleMs", 5000L);
+    static volatile long probeDeadlineMillis = 2000L;
+    /** searchRequest { "", base, never, 0, 0, false, (objectClass=*), ["1.1"] }, message id 2147483647. */
+    static final byte[] PROBE = {0x30, 0x2d, 0x02, 0x04, 0x7f, (byte) 0xff, (byte) 0xff, (byte) 0xff,
+        0x63, 0x25, 0x04, 0x00, 0x0a, 0x01, 0x00, 0x0a, 0x01, 0x00, 0x02, 0x01, 0x00, 0x02, 0x01, 0x00, 0x01, 0x01, 0x00,
+        (byte) 0x87, 0x0b, 'o', 'b', 'j', 'e', 'c', 't', 'C', 'l', 'a', 's', 's',
+        0x30, 0x05, 0x04, 0x03, '1', '.', '1'};
+
     static void scan() {
         long now = System.nanoTime();
-        long limit = TimeUnit.MILLISECONDS.toNanos(deadlineMillis);
         for (WatchedSocket s : LIVE) {
             long since = s.awaitingSince;
+            long limit = TimeUnit.MILLISECONDS.toNanos(s.probing ? probeDeadlineMillis : deadlineMillis);
             if (since != 0 && now - since > limit) {
                 System.err.println("portcullis: closed an LDAP connection to " + s.getRemoteSocketAddress()
-                        + ": no reply in " + deadlineMillis + " ms (its server gone)");
+                        + ": no reply in " + TimeUnit.NANOSECONDS.toMillis(limit) + " ms (its server gone)");
                 try {
                     s.close();
                 } catch (IOException e) {
                     LIVE.remove(s);
                 }
+            } else if (since == 0 && s.replied && now - s.lastActivity > TimeUnit.MILLISECONDS.toNanos(probeIdleMillis)) {
+                s.probe();
             }
         }
     }
@@ -241,8 +261,45 @@ public final class ReplyWatchSocketFactory extends SocketFactory implements Comp
     /** A socket that knows since when a reply is awaited (0: none). */
     static final class WatchedSocket extends Socket {
         volatile long awaitingSince;
+        /** The awaited reply is a probe's (its shorter deadline). */
+        volatile boolean probing;
+        /** A reply was ever read (the connection is up and bound). */
+        volatile boolean replied;
+        volatile long lastActivity = System.nanoTime();
+        /** JNDI's writes and the probe's, one at a time (whole messages). */
+        private final Object writeLock = new Object();
         private InputStream in;
         private OutputStream out;
+        private OutputStream raw;
+
+        /** The probe, written only while nothing is awaited (under the write lock). */
+        void probe() {
+            synchronized (writeLock) {
+                if (awaitingSince != 0 || isClosed() || raw == null) {
+                    return;
+                }
+                try {
+                    probing = true;
+                    awaiting();
+                    raw.write(PROBE);
+                    raw.flush();
+                    lastActivity = System.nanoTime();
+                } catch (IOException e) {
+                    try {
+                        close();
+                    } catch (IOException ignored) {
+                        // closed anyway
+                    }
+                }
+            }
+        }
+
+        private void readSome() {
+            awaitingSince = 0;
+            probing = false;
+            replied = true;
+            lastActivity = System.nanoTime();
+        }
 
         @Override
         public void connect(SocketAddress endpoint, int timeout) throws IOException {
@@ -258,7 +315,7 @@ public final class ReplyWatchSocketFactory extends SocketFactory implements Comp
                     public int read() throws IOException {
                         int b = super.read();
                         if (b >= 0) {
-                            awaitingSince = 0;
+                            readSome();
                         }
                         return b;
                     }
@@ -267,7 +324,7 @@ public final class ReplyWatchSocketFactory extends SocketFactory implements Comp
                     public int read(byte[] buf, int off, int len) throws IOException {
                         int n = super.read(buf, off, len);
                         if (n > 0) {
-                            awaitingSince = 0;
+                            readSome();
                         }
                         return n;
                     }
@@ -279,17 +336,31 @@ public final class ReplyWatchSocketFactory extends SocketFactory implements Comp
         @Override
         public synchronized OutputStream getOutputStream() throws IOException {
             if (out == null) {
-                out = new FilterOutputStream(super.getOutputStream()) {
+                raw = super.getOutputStream();
+                out = new FilterOutputStream(raw) {
                     @Override
                     public void write(int b) throws IOException {
-                        awaiting();
-                        super.out.write(b);
+                        synchronized (writeLock) {
+                            awaiting();
+                            super.out.write(b);
+                            lastActivity = System.nanoTime();
+                        }
                     }
 
                     @Override
                     public void write(byte[] buf, int off, int len) throws IOException {
-                        awaiting();
-                        super.out.write(buf, off, len);
+                        synchronized (writeLock) {
+                            awaiting();
+                            super.out.write(buf, off, len);
+                            lastActivity = System.nanoTime();
+                        }
+                    }
+
+                    @Override
+                    public void flush() throws IOException {
+                        synchronized (writeLock) {
+                            super.out.flush();
+                        }
                     }
                 };
             }
