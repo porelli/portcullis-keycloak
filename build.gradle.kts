@@ -36,9 +36,9 @@ val httpcore = "4.4.16"           // quarkus-bom 3.40.1
 // The LDAP reply watch (contract §8.1, HA follow-ups 4, item 2): JDK only,
 // its own jar on the JVM's boot class path (the Dockerfile's
 // JDK_JAVA_OPTIONS), never in providers/.
-val ldapwatch: SourceSet by sourceSets.creating
+val ldapwatch: SourceSet = sourceSets.create("ldapwatch")
 
-val ldapwatchJar by tasks.registering(Jar::class) {
+tasks.register<Jar>("ldapwatchJar") {
     archiveFileName = "portcullis-ldap-watch.jar"
     from(ldapwatch.output)
 }
