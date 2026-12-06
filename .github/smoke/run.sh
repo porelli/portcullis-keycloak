@@ -174,7 +174,9 @@ fi
 # The LDAP reply watch (contract §8.1, HA follow-ups 4, item 2) is the
 # factory of the federation's connections in the image's own JVM: its line
 # once JNDI loaded it (the jar on the boot class path, its jndi.properties).
-if [ "$rc" = 0 ] && [ "$MODE" = outage ] && ! docker logs "$KC_CONTAINER" 2>&1 | grep -q "portcullis: LDAP connections without a reply in "; then
+# (grep reads the whole log: with -q it would stop at the match and
+# pipefail would count docker's SIGPIPE.)
+if [ "$rc" = 0 ] && [ "$MODE" = outage ] && ! docker logs "$KC_CONTAINER" 2>&1 | grep -F "portcullis: LDAP connections without a reply in " >/dev/null; then
   echo "::error::the LDAP reply watch isn't the federation's socket factory (no line from it in Keycloak's log)"
   rc=1
 fi
