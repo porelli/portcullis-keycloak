@@ -1,0 +1,209 @@
+package eu.portcullis.ldapwatch;
+
+import java.io.FilterInputStream;
+import java.io.FilterOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.Socket;
+import java.net.SocketAddress;
+import java.util.Comparator;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
+import javax.net.SocketFactory;
+
+/**
+ * The socket factory of Keycloak's LDAP connections (contract §8.1, HA
+ * follow-ups 4, item 2): a connection that got no byte back within the
+ * deadline after a request was written is closed.
+ *
+ * <p>Why: JNDI's pool keeps a connection whose reply timed out (JDK 21
+ * {@code Connection.readReply} abandons the request but leaves the socket
+ * open, and the context's close releases it to the pool). When an LLDAP
+ * pod's node goes away without a reset (a reboot, a power loss) the pooled
+ * connection to it stays open for TCP's retransmission time (about 15 min),
+ * and as the pool hands out its first idle connection, every lookup took
+ * it, waited the read timeout and failed: VM run 47544097788, 42 of 60
+ * sign-ins with one of the two LLDAPs gone. Closed here, the connection's
+ * reader thread sees the socket closed and JNDI drops it from the pool; the
+ * next lookup connects through the Service to a live pod.
+ *
+ * <p>Conservative: any byte read clears the wait (a live server is never
+ * cut), an idle connection is never touched, and only plain sockets are
+ * made (an ldaps federation names its own factory). A Comparator, as JNDI
+ * requires of a custom factory before it pools its connections
+ * (LdapPoolManager.isPoolingAllowed): pooling stays on (contract §8.1,
+ * ruling A2: off costs about 460 ms per sign-in).
+ */
+public final class ReplyWatchSocketFactory extends SocketFactory implements Comparator<Object> {
+    /** The deadline: Keycloak's LDAP read timeout (5 s) plus one. */
+    static volatile long deadlineMillis = Long.getLong("portcullis.ldap.replyDeadlineMs", 6000L);
+    static volatile long scanMillis = 250L;
+
+    static final Set<WatchedSocket> LIVE = ConcurrentHashMap.newKeySet();
+    private static final ReplyWatchSocketFactory DEFAULT = new ReplyWatchSocketFactory();
+    private static volatile ScheduledExecutorService watcher;
+
+    /** JNDI's entry point (com.sun.jndi.ldap.Connection: getDefault()). */
+    public static SocketFactory getDefault() {
+        start();
+        return DEFAULT;
+    }
+
+    private static synchronized void start() {
+        if (watcher != null) {
+            return;
+        }
+        ScheduledExecutorService s = Executors.newSingleThreadScheduledExecutor(r -> {
+            Thread t = new Thread(r, "portcullis-ldap-reply-watch");
+            t.setDaemon(true);
+            return t;
+        });
+        s.scheduleWithFixedDelay(ReplyWatchSocketFactory::scan, scanMillis, scanMillis, TimeUnit.MILLISECONDS);
+        watcher = s;
+        System.err.println("portcullis: LDAP connections without a reply in " + deadlineMillis + " ms are closed (out of the pool)");
+    }
+
+    static void scan() {
+        long now = System.nanoTime();
+        long limit = TimeUnit.MILLISECONDS.toNanos(deadlineMillis);
+        for (WatchedSocket s : LIVE) {
+            long since = s.awaitingSince;
+            if (since != 0 && now - since > limit) {
+                System.err.println("portcullis: closed an LDAP connection to " + s.getRemoteSocketAddress()
+                        + ": no reply in " + deadlineMillis + " ms (its server gone)");
+                try {
+                    s.close();
+                } catch (IOException e) {
+                    LIVE.remove(s);
+                }
+            }
+        }
+    }
+
+    /**
+     * JNDI's pool key compares the factories' names with it (ClientId
+     * invokes compare(Object, Object) with the two class names): equal
+     * names, one pool per server and identity.
+     */
+    @Override
+    public int compare(Object a, Object b) {
+        return String.valueOf(a).compareTo(String.valueOf(b));
+    }
+
+    @Override
+    public Socket createSocket() {
+        return new WatchedSocket();
+    }
+
+    @Override
+    public Socket createSocket(String host, int port) throws IOException {
+        return connected(new InetSocketAddress(host, port), null);
+    }
+
+    @Override
+    public Socket createSocket(String host, int port, InetAddress localHost, int localPort) throws IOException {
+        return connected(new InetSocketAddress(host, port), new InetSocketAddress(localHost, localPort));
+    }
+
+    @Override
+    public Socket createSocket(InetAddress host, int port) throws IOException {
+        return connected(new InetSocketAddress(host, port), null);
+    }
+
+    @Override
+    public Socket createSocket(InetAddress address, int port, InetAddress localAddress, int localPort) throws IOException {
+        return connected(new InetSocketAddress(address, port), new InetSocketAddress(localAddress, localPort));
+    }
+
+    private static Socket connected(SocketAddress to, SocketAddress local) throws IOException {
+        WatchedSocket s = new WatchedSocket();
+        try {
+            if (local != null) {
+                s.bind(local);
+            }
+            s.connect(to);
+        } catch (IOException e) {
+            s.close();
+            throw e;
+        }
+        return s;
+    }
+
+    /** A socket that knows since when a reply is awaited (0: none). */
+    static final class WatchedSocket extends Socket {
+        volatile long awaitingSince;
+        private InputStream in;
+        private OutputStream out;
+
+        @Override
+        public void connect(SocketAddress endpoint, int timeout) throws IOException {
+            super.connect(endpoint, timeout);
+            LIVE.add(this);
+        }
+
+        @Override
+        public synchronized InputStream getInputStream() throws IOException {
+            if (in == null) {
+                in = new FilterInputStream(super.getInputStream()) {
+                    @Override
+                    public int read() throws IOException {
+                        int b = super.read();
+                        if (b >= 0) {
+                            awaitingSince = 0;
+                        }
+                        return b;
+                    }
+
+                    @Override
+                    public int read(byte[] buf, int off, int len) throws IOException {
+                        int n = super.read(buf, off, len);
+                        if (n > 0) {
+                            awaitingSince = 0;
+                        }
+                        return n;
+                    }
+                };
+            }
+            return in;
+        }
+
+        @Override
+        public synchronized OutputStream getOutputStream() throws IOException {
+            if (out == null) {
+                out = new FilterOutputStream(super.getOutputStream()) {
+                    @Override
+                    public void write(int b) throws IOException {
+                        awaiting();
+                        super.out.write(b);
+                    }
+
+                    @Override
+                    public void write(byte[] buf, int off, int len) throws IOException {
+                        awaiting();
+                        super.out.write(buf, off, len);
+                    }
+                };
+            }
+            return out;
+        }
+
+        private void awaiting() {
+            if (awaitingSince == 0) {
+                long now = System.nanoTime();
+                awaitingSince = now == 0 ? 1 : now;
+            }
+        }
+
+        @Override
+        public synchronized void close() throws IOException {
+            LIVE.remove(this);
+            super.close();
+        }
+    }
+}
