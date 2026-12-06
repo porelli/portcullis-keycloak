@@ -1392,7 +1392,7 @@ def glauth_config(people):
         caps = '\n  [[users.capabilities]]\n    action = "search"\n    object = "*"' if search else ""
         return (f'[[users]]\n  name = "{name}"\n  uidnumber = {uid}\n  primarygroup = {group}\n'
                 f'  mail = "{name}@smoke.test"\n  givenname = "{name.title()}"\n  sn = "Smoke"\n  passsha256 = "{h}"{caps}\n')
-    out = ('[ldap]\n  enabled = true\n  listen = "0.0.0.0:3893"\n[ldaps]\n  enabled = false\n'
+    out = ('[ldap]\n  enabled = true\n  listen = "0.0.0.0:3890"\n[ldaps]\n  enabled = false\n'
            f'[backend]\n  datastore = "config"\n  baseDN = "{LDAP_BASE}"\n  nameformat = "cn"\n  groupformat = "ou"\n')
     out += entry("svc", 5001, people["svc"][1], 5501, True)
     for name, (uid, pw) in people.items():
@@ -1411,7 +1411,9 @@ def ldap(action):
     name = os.environ["SMOKE_LDAP_CONTAINER"]
     subprocess.run(["docker", "rm", "-f", name], capture_output=True)
     if action == "up":
-        subprocess.run(["docker", "run", "-d", "--name", name, "--network", os.environ["SMOKE_NET"],
+        # Reached as core reaches LLDAP: ldap://lldap:3890 (the network alias;
+        # the LDAP reply watch makes plain sockets to that endpoint only).
+        subprocess.run(["docker", "run", "-d", "--name", name, "--network", os.environ["SMOKE_NET"], "--network-alias", "lldap",
                         "-v", os.environ["SMOKE_LDAP_DIR"] + ":/config:ro", "--entrypoint", "/app/glauth",
                         os.environ["GLAUTH_IMAGE"], "-c", "/config/config.cfg"], check=True, capture_output=True)
         for _ in range(60):
@@ -1424,8 +1426,7 @@ def ldap(action):
 
 def ldap_federation(token, bind_pw):
     realm_id, _ = http("GET", f"{KC}/admin/realms/{REALM}", token=token)
-    host = os.environ["SMOKE_LDAP_CONTAINER"]
-    cfg = {"vendor": ["other"], "connectionUrl": [f"ldap://{host}:3893"],
+    cfg = {"vendor": ["other"], "connectionUrl": ["ldap://lldap:3890"],
            "bindDn": [f"cn=svc,ou=svcaccts,ou=users,{LDAP_BASE}"], "bindCredential": [bind_pw], "authType": ["simple"],
            "usersDn": [f"ou=users,{LDAP_BASE}"], "searchScope": ["2"], "customUserSearchFilter": ["(!(cn=svc))"],
            "usernameLDAPAttribute": ["cn"], "rdnLDAPAttribute": ["cn"], "uuidLDAPAttribute": ["uidNumber"],
