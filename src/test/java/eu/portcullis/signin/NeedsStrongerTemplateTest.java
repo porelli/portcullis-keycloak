@@ -102,8 +102,8 @@ class NeedsStrongerTemplateTest {
         String html = render(page).replaceAll("\\s+", " ");
         assertTrue(html.contains("Gitea needs a stronger sign-in"), html);
         assertTrue(html.contains("You signed in with a <b>password</b>. Gitea accepts any one of:"), html);
-        assertTrue(html.contains("<li>a passkey <span class=\"portcullis-sub\">— you don&#39;t have one yet</span></li>"), html);
-        assertTrue(html.contains("<li>a YubiKey certificate</li>"), html);
+        assertTrue(html.contains("<span>a passkey <span class=\"portcullis-sub pc-sub\">— you don&#39;t have one yet</span></span></li>"), html);
+        assertTrue(html.contains("<span>a YubiKey certificate</span></li>"), html);
         assertTrue(html.contains("id=\"needs-stronger\""), html);
         assertTrue(html.contains("href=\"" + acct + "\">Set up a passkey</a>"), html);
         assertTrue(html.contains(">Sign-in methods</a>"), html);
@@ -118,8 +118,8 @@ class NeedsStrongerTemplateTest {
         NeedsStronger page = NeedsStronger.of("Gitea", Set.of("passkey_synced"),
                 List.of(Set.of("yubikey_cert"), Set.of("browser_cert")), Set.of(), false, signin);
         String html = render(page).replaceAll("\\s+", " ");
-        assertTrue(html.contains("<li>a YubiKey certificate</li>"), html);
-        assertTrue(html.contains("<li>a browser certificate</li>"), html);
+        assertTrue(html.contains("<span>a YubiKey certificate</span></li>"), html);
+        assertTrue(html.contains("<span>a browser certificate</span></li>"), html);
         assertTrue(html.contains("href=\"" + signin + "\">Sign-in methods</a>"), html);
         assertTrue(html.contains("or ask your admin"), html);
         assertFalse(html.toLowerCase(Locale.ROOT).contains("mtls"), html);
@@ -153,7 +153,7 @@ class NeedsStrongerTemplateTest {
         assertFalse(pwd.getAlternatives().get(0).isNotSetUp());
         assertTrue(pwd.getAlternatives().get(0).isNoAuthenticator());
         String html = render(pwd).replaceAll("\\s+", " ");
-        assertTrue(html.contains("<li>a password and a code from an authenticator app <span class=\"portcullis-sub\">— you don&#39;t have an authenticator app yet</span></li>"), html);
+        assertTrue(html.contains("<span>a password and a code from an authenticator app <span class=\"portcullis-sub pc-sub\">— you don&#39;t have an authenticator app yet</span></span></li>"), html);
         assertFalse(html.contains("portcullis-set-up-authenticator"), html);
 
         NeedsStronger spk = NeedsStronger.of("Gitea", Set.of("passkey_synced"), code, Set.of(), false, signin);

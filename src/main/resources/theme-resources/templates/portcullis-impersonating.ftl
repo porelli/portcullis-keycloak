@@ -30,14 +30,16 @@
                     ${msg("portcullisImpersonationRefused", portcullis.person!"")}
                 </#if>
             </p>
+            <#if portcullis.signInAgainUrl?? || portcullis.stopUrl??>
             <div class="pc-actions">
                 <#if portcullis.signInAgainUrl??>
-                    <a id="portcullis-impersonation-sign-in-again" class="${(properties.kcButtonPrimaryClass)!""}" href="${portcullis.signInAgainUrl}">${msg("portcullisImpersonationSignInAgain")}</a>
+                    <a id="portcullis-impersonation-sign-in-again" class="${(properties.kcButtonPrimaryClass)!""}" href="${portcullis.signInAgainUrl}"><svg class="ic" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" width="16" height="16"><path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4"/><path d="m10 17 5-5-5-5"/><path d="M15 12H3"/></svg>${msg("portcullisImpersonationSignInAgain")}</a>
                 </#if>
                 <#if portcullis.stopUrl??>
                     <a id="portcullis-impersonation-stop" class="${(properties.kcButtonPrimaryClass)!""}" href="${portcullis.stopUrl}">${msg("portcullisImpersonationStop")}</a>
                 </#if>
             </div>
+            </#if>
         </div>
     </#if>
 </@layout.registrationLayout>

@@ -52,7 +52,8 @@ class ImpersonatingTemplateTest {
         String ended = render(ImpersonatingPage.ended("alice", AGAIN), null);
         assertTrue(ended.contains("Your session as alice has ended."), ended);
         // Ended: Sign in again (the authorize again), never Stop.
-        assertTrue(ended.contains("href=\"" + AGAIN + "\">Sign in again</a>"), ended);
+        assertTrue(ended.contains("href=\"" + AGAIN + "\""), ended);
+        assertTrue(ended.contains("Sign in again</a>"), ended);
         assertFalse(ended.contains(">Stop</a>"), ended);
         String needs = render(ImpersonatingPage.needs("Gitea", List.of("security_key", "yubikey_cert"), "root", "alice", STOP), null);
         assertTrue(needs.contains("Gitea needs a security key or a YubiKey certificate. root&#39;s sign-in didn&#39;t use them, and a session as alice can&#39;t add one: Stop, sign in with them, and start again."), needs);
