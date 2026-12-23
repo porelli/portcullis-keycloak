@@ -76,7 +76,7 @@ class BannerTemplateTest {
         assertTrue(html.contains("role=\"alert\""), html);
         assertTrue(html.contains("<svg class=\"ic\" aria-hidden=\"true\""), html);
         assertTrue(html.contains("<span class=\"sp\">"), html);
-        assertTrue(html.contains("You are signed in as alice (by root) · reason "&lt;b&gt;&quot;&#39;&amp;" · 10 min left"), html);
+        assertTrue(html.contains("You are signed in as alice (by root) · reason \u201C&lt;b&gt;&quot;&#39;&amp;\u201D · 10 min left"), html);
         assertFalse(html.contains("<b>\"'&"), html);
         assertTrue(html.contains("id=\"portcullis-impersonation-stop-banner\""), html);
         assertTrue(html.contains("class=\"pc-btn pc-btn--sm\""), html);
