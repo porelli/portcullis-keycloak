@@ -289,12 +289,69 @@ class LetThroughTest {
         assertTrue(html.contains("Let through — opening &lt;b&gt;x&lt;/b&gt;…"), html);
         assertFalse(html.contains("<b>x"), html);
         assertTrue(html.contains("<form id=\"portcullis-let-through-form\" action=\"https://auth.example.com/realms/portcullis/login-actions/required-action?execution=portcullis-let-through&amp;client_id=a&amp;tab_id=b\" method=\"post\">"), html);
-        assertTrue(html.contains("<noscript><input id=\"portcullis-let-through-continue\""), html);
+        assertTrue(html.contains("<noscript>"), html);
+        assertTrue(html.contains("id=\"portcullis-let-through-continue\""), html);
         assertTrue(html.contains("<script src=\"/resources/x/login/portcullis/js/portcullis-let-through.js\"></script>"), html);
         assertFalse(html.contains("<script>"), html);
 
         String app = NeedsStrongerTemplateTest.render(LetThrough.PAGE,
                 Map.of(LetThrough.ATTRIBUTE, LetThroughPage.of(null), "url", url));
         assertTrue(app.contains("Let through — opening your app…"), app);
+    }
+
+    @Test
+    void bannerInFormUnderAStockLayout() throws Exception {
+        Map<String, Object> url = Map.of("loginAction", "https://auth.example.com/realms/portcullis/login-actions/required-action?execution=portcullis-let-through&client_id=a&tab_id=b",
+                "resourcesPath", "/resources/x/login/portcullis");
+        java.time.Instant now = java.time.Instant.parse("2026-12-22T10:00:00Z");
+        ImpersonationBanner banner = ImpersonationBanner.of(new Impersonation.Info(ImpersonationFileTest.ID, "root", "checking quota",
+                now.plusSeconds(600)), "alice", "https://people.example.com/impersonation/stop", now);
+        Map<String, Object> attrs = new java.util.HashMap<>();
+        attrs.put(LetThrough.ATTRIBUTE, LetThroughPage.of("cloud.example.org"));
+        attrs.put("impersonation", banner);
+        attrs.put("url", url);
+        String html = NeedsStrongerTemplateTest.render(LetThrough.PAGE, attrs).replaceAll("\\s+", " ");
+        assertTrue(html.contains("<main>"), html);
+        assertTrue(html.contains("id=\"portcullis-impersonation-banner\""), html);
+        assertTrue(html.contains("id=\"portcullis-impersonation-stop-banner\""), html);
+        int bannerStart = html.indexOf("id=\"portcullis-impersonation-banner\"");
+        int mainStart = html.indexOf("<main>");
+        int mainEnd = html.indexOf("</main>");
+        assertTrue(mainStart < bannerStart, "banner appears after <main>");
+        assertTrue(bannerStart < mainEnd, "banner appears inside <main>");
+    }
+
+    @Test
+    void noBannerInFormWhenTheLayoutShowedIt() throws Exception {
+        Map<String, Object> url = Map.of("loginAction", "https://auth.example.com/realms/portcullis/login-actions/required-action?execution=portcullis-let-through&client_id=a&tab_id=b",
+                "resourcesPath", "/resources/x/login/portcullis");
+        java.time.Instant now = java.time.Instant.parse("2026-12-22T10:00:00Z");
+        ImpersonationBanner banner = ImpersonationBanner.of(new Impersonation.Info(ImpersonationFileTest.ID, "root", "checking quota",
+                now.plusSeconds(600)), "alice", "https://people.example.com/impersonation/stop", now);
+        String layoutWithBanner = "<#macro registrationLayout displayMessage=true>"
+                + "<#global portcullisBannerShown=true>"
+                + "<h1><#nested \"header\"></h1><main><#nested \"form\"></main></#macro>";
+        Map<String, Object> attrs = new java.util.HashMap<>();
+        attrs.put(LetThrough.ATTRIBUTE, LetThroughPage.of("cloud.example.org"));
+        attrs.put("impersonation", banner);
+        attrs.put("url", url);
+        String html = NeedsStrongerTemplateTest.render(LetThrough.PAGE, attrs, layoutWithBanner)
+                .replaceAll("\\s+", " ");
+        assertFalse(html.contains("id=\"portcullis-impersonation-banner\""), "no banner inside <main> when the layout showed it: " + html);
+        assertFalse(html.contains("id=\"portcullis-impersonation-stop-banner\""), html);
+    }
+
+    @Test
+    void keepsEveryHook() throws Exception {
+        Map<String, Object> url = Map.of("loginAction", "https://auth.example.com/realms/portcullis/login-actions/required-action?execution=portcullis-let-through&client_id=a&tab_id=b",
+                "resourcesPath", "/resources/x/login/portcullis");
+        String html = NeedsStrongerTemplateTest.render(LetThrough.PAGE,
+                Map.of(LetThrough.ATTRIBUTE, LetThroughPage.of("cloud.example.org"), "url", url)).replaceAll("\\s+", " ");
+        assertTrue(html.contains("id=\"portcullis-let-through\""), html);
+        assertTrue(html.contains("class=\"portcullis-let-through\""), html);
+        assertTrue(html.contains("id=\"portcullis-let-through-text\""), html);
+        assertTrue(html.contains("class=\"pc-let portcullis-let-through-text\""), html);
+        assertTrue(html.contains("id=\"portcullis-let-through-form\""), html);
+        assertTrue(html.contains("action=\"https://auth.example.com/realms/portcullis/login-actions/required-action?execution=portcullis-let-through&amp;client_id=a&amp;tab_id=b\""), html);
     }
 }

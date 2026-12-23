@@ -40,12 +40,17 @@ class NeedsStrongerTemplateTest {
 
     /** The jar's template name rendered with these attributes (plus msg and properties). */
     static String render(String name, Map<String, Object> attributes) throws Exception {
+        return render(name, attributes, "<#macro registrationLayout displayMessage=true>"
+                + "<h1><#nested \"header\"></h1><main><#nested \"form\"></main></#macro>");
+    }
+
+    /** The jar's template name rendered with these attributes (plus msg and properties), with a custom template.ftl stub. */
+    static String render(String name, Map<String, Object> attributes, String templateFtl) throws Exception {
         Configuration cfg = new Configuration(Configuration.VERSION_2_3_32);
         cfg.setOutputFormat(HTMLOutputFormat.INSTANCE);
         cfg.setNewBuiltinClassResolver(TemplateClassResolver.ALLOWS_NOTHING_RESOLVER);
         StringTemplateLoader stub = new StringTemplateLoader();
-        stub.putTemplate("template.ftl", "<#macro registrationLayout displayMessage=true>"
-                + "<h1><#nested \"header\"></h1><main><#nested \"form\"></main></#macro>");
+        stub.putTemplate("template.ftl", templateFtl);
         cfg.setTemplateLoader(new MultiTemplateLoader(new TemplateLoader[] {
             stub, new ClassTemplateLoader(NeedsStrongerTemplateTest.class, "/theme-resources/templates")}));
         Properties messages = new Properties();
@@ -97,8 +102,8 @@ class NeedsStrongerTemplateTest {
         String html = render(page).replaceAll("\\s+", " ");
         assertTrue(html.contains("Gitea needs a stronger sign-in"), html);
         assertTrue(html.contains("You signed in with a <b>password</b>. Gitea accepts any one of:"), html);
-        assertTrue(html.contains("<li>a passkey <span class=\"portcullis-sub\">— you don&#39;t have one yet</span></li>"), html);
-        assertTrue(html.contains("<li>a YubiKey certificate</li>"), html);
+        assertTrue(html.contains("<span>a passkey <span class=\"portcullis-sub pc-sub\">— you don&#39;t have one yet</span></span></li>"), html);
+        assertTrue(html.contains("<span>a YubiKey certificate</span></li>"), html);
         assertTrue(html.contains("id=\"needs-stronger\""), html);
         assertTrue(html.contains("href=\"" + acct + "\">Set up a passkey</a>"), html);
         assertTrue(html.contains(">Sign-in methods</a>"), html);
@@ -113,8 +118,8 @@ class NeedsStrongerTemplateTest {
         NeedsStronger page = NeedsStronger.of("Gitea", Set.of("passkey_synced"),
                 List.of(Set.of("yubikey_cert"), Set.of("browser_cert")), Set.of(), false, signin);
         String html = render(page).replaceAll("\\s+", " ");
-        assertTrue(html.contains("<li>a YubiKey certificate</li>"), html);
-        assertTrue(html.contains("<li>a browser certificate</li>"), html);
+        assertTrue(html.contains("<span>a YubiKey certificate</span></li>"), html);
+        assertTrue(html.contains("<span>a browser certificate</span></li>"), html);
         assertTrue(html.contains("href=\"" + signin + "\">Sign-in methods</a>"), html);
         assertTrue(html.contains("or ask your admin"), html);
         assertFalse(html.toLowerCase(Locale.ROOT).contains("mtls"), html);
@@ -148,7 +153,7 @@ class NeedsStrongerTemplateTest {
         assertFalse(pwd.getAlternatives().get(0).isNotSetUp());
         assertTrue(pwd.getAlternatives().get(0).isNoAuthenticator());
         String html = render(pwd).replaceAll("\\s+", " ");
-        assertTrue(html.contains("<li>a password and a code from an authenticator app <span class=\"portcullis-sub\">— you don&#39;t have an authenticator app yet</span></li>"), html);
+        assertTrue(html.contains("<span>a password and a code from an authenticator app <span class=\"portcullis-sub pc-sub\">— you don&#39;t have an authenticator app yet</span></span></li>"), html);
         assertFalse(html.contains("portcullis-set-up-authenticator"), html);
 
         NeedsStronger spk = NeedsStronger.of("Gitea", Set.of("passkey_synced"), code, Set.of(), false, signin);
@@ -168,6 +173,54 @@ class NeedsStrongerTemplateTest {
         NeedsStronger both = NeedsStronger.of("Gitea", Set.of("password"), List.of(Set.of("passkey_synced", "totp")), Set.of(), false, signin);
         assertTrue(both.getAlternatives().get(0).isNotSetUp());
         assertFalse(both.getAlternatives().get(0).isNoAuthenticator());
+    }
+
+    @Test
+    void bannerInFormUnderAStockLayout() throws Exception {
+        NeedsStronger page = NeedsStronger.of("Gitea", Set.of("password"), standard(), Set.of(), false,
+                "https://people.example.com/signin");
+        java.time.Instant now = java.time.Instant.parse("2026-12-22T10:00:00Z");
+        ImpersonationBanner banner = ImpersonationBanner.of(new Impersonation.Info(ImpersonationFileTest.ID, "root", "checking quota",
+                now.plusSeconds(600)), "alice", "https://people.example.com/impersonation/stop", now);
+        String html = render(TemplateAuthenticator.PAGE, Map.of(TemplateAuthenticator.ATTRIBUTE, page, NeedsStronger.BANNER, banner))
+                .replaceAll("\\s+", " ");
+        assertTrue(html.contains("<main>"), html);
+        assertTrue(html.contains("id=\"portcullis-impersonation-banner\""), html);
+        assertTrue(html.contains("id=\"portcullis-impersonation-stop-banner\""), html);
+        int bannerStart = html.indexOf("id=\"portcullis-impersonation-banner\"");
+        int mainStart = html.indexOf("<main>");
+        int mainEnd = html.indexOf("</main>");
+        assertTrue(mainStart < bannerStart, "banner appears after <main>");
+        assertTrue(bannerStart < mainEnd, "banner appears inside <main>");
+        assertTrue(html.indexOf("id=\"portcullis-impersonation-banner\"")
+                == html.lastIndexOf("id=\"portcullis-impersonation-banner\""), "banner appears once only");
+    }
+
+    @Test
+    void noBannerInFormWhenTheLayoutShowedIt() throws Exception {
+        NeedsStronger page = NeedsStronger.of("Gitea", Set.of("password"), standard(), Set.of(), false,
+                "https://people.example.com/signin");
+        java.time.Instant now = java.time.Instant.parse("2026-12-22T10:00:00Z");
+        ImpersonationBanner banner = ImpersonationBanner.of(new Impersonation.Info(ImpersonationFileTest.ID, "root", "checking quota",
+                now.plusSeconds(600)), "alice", "https://people.example.com/impersonation/stop", now);
+        String layoutWithBanner = "<#macro registrationLayout displayMessage=true>"
+                + "<#global portcullisBannerShown=true>"
+                + "<h1><#nested \"header\"></h1><main><#nested \"form\"></main></#macro>";
+        String html = render(TemplateAuthenticator.PAGE, Map.of(TemplateAuthenticator.ATTRIBUTE, page, NeedsStronger.BANNER, banner), layoutWithBanner)
+                .replaceAll("\\s+", " ");
+        assertFalse(html.contains("id=\"portcullis-impersonation-banner\""), "no banner inside <main> when the layout showed it: " + html);
+        assertFalse(html.contains("id=\"portcullis-impersonation-stop-banner\""), html);
+    }
+
+    @Test
+    void keepsEveryHook() throws Exception {
+        NeedsStronger page = NeedsStronger.of("Gitea", Set.of("password"),
+                List.of(Set.of("passkey_synced"), Set.of("yubikey_cert")), Set.of(), true,
+                "https://people.example.com/signin");
+        String html = render(page).replaceAll("\\s+", " ");
+        assertTrue(html.contains("id=\"needs-stronger\""), html);
+        assertTrue(html.contains("id=\"portcullis-set-up-passkey\""), html);
+        assertTrue(html.contains("id=\"portcullis-sign-in-methods\""), html);
     }
 
     @Test

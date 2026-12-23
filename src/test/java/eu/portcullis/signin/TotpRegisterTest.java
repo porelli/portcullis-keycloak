@@ -478,4 +478,48 @@ class TotpRegisterTest {
         assertFalse(ftl.contains("?no_esc"));
         assertFalse(ftl.contains("noautoesc"));
     }
+
+    @Test
+    void bannerInFormUnderAStockLayout() throws Exception {
+        java.time.Instant now = java.time.Instant.parse("2026-12-22T10:00:00Z");
+        ImpersonationBanner banner = ImpersonationBanner.of(new Impersonation.Info(ImpersonationFileTest.ID, "root", "checking quota",
+                now.plusSeconds(600)), "alice", "https://people.example.com/impersonation/stop", now);
+        Map<String, Object> attrs = new java.util.HashMap<>();
+        attrs.put(TotpRegister.ATTRIBUTE, new TotpRegister.Refusal(TotpRegister.LIMIT, "https://people.example.com/signin"));
+        attrs.put("impersonation", banner);
+        String html = NeedsStrongerTemplateTest.render(TotpRegister.PAGE, attrs).replaceAll("\\s+", " ");
+        assertTrue(html.contains("<main>"), html);
+        assertTrue(html.contains("id=\"portcullis-impersonation-banner\""), html);
+        assertTrue(html.contains("id=\"portcullis-impersonation-stop-banner\""), html);
+        int bannerStart = html.indexOf("id=\"portcullis-impersonation-banner\"");
+        int mainStart = html.indexOf("<main>");
+        int mainEnd = html.indexOf("</main>");
+        assertTrue(mainStart < bannerStart, "banner appears after <main>");
+        assertTrue(bannerStart < mainEnd, "banner appears inside <main>");
+    }
+
+    @Test
+    void noBannerInFormWhenTheLayoutShowedIt() throws Exception {
+        java.time.Instant now = java.time.Instant.parse("2026-12-22T10:00:00Z");
+        ImpersonationBanner banner = ImpersonationBanner.of(new Impersonation.Info(ImpersonationFileTest.ID, "root", "checking quota",
+                now.plusSeconds(600)), "alice", "https://people.example.com/impersonation/stop", now);
+        String layoutWithBanner = "<#macro registrationLayout displayMessage=true>"
+                + "<#global portcullisBannerShown=true>"
+                + "<h1><#nested \"header\"></h1><main><#nested \"form\"></main></#macro>";
+        Map<String, Object> attrs = new java.util.HashMap<>();
+        attrs.put(TotpRegister.ATTRIBUTE, new TotpRegister.Refusal(TotpRegister.LIMIT, "https://people.example.com/signin"));
+        attrs.put("impersonation", banner);
+        String html = NeedsStrongerTemplateTest.render(TotpRegister.PAGE, attrs, layoutWithBanner)
+                .replaceAll("\\s+", " ");
+        assertFalse(html.contains("id=\"portcullis-impersonation-banner\""), "no banner inside <main> when the layout showed it: " + html);
+        assertFalse(html.contains("id=\"portcullis-impersonation-stop-banner\""), html);
+    }
+
+    @Test
+    void keepsEveryHook() throws Exception {
+        String html = NeedsStrongerTemplateTest.render(TotpRegister.PAGE, Map.of(TotpRegister.ATTRIBUTE,
+                new TotpRegister.Refusal(TotpRegister.LIMIT, "https://people.example.com/signin"))).replaceAll("\\s+", " ");
+        assertTrue(html.contains("id=\"portcullis-totp-refused\""), html);
+        assertTrue(html.contains("id=\"portcullis-sign-in-methods\""), html);
+    }
 }
