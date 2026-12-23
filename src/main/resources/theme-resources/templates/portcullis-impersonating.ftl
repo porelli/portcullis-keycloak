@@ -5,6 +5,7 @@
      attribute impersonation is set, and Stop links to people.<domain>/impersonation/stop.
      Every value relies on FreeMarker's HTML auto-escaping, never unescaped. -->
 <#import "template.ftl" as layout>
+<#import "portcullis-banner.ftl" as pcb>
 <#macro methods list><#list list as m>${msg("portcullisArticle_" + m)} ${msg("portcullisMethod_" + m)}<#sep> ${msg("portcullisOr")} </#sep></#list></#macro>
 <@layout.registrationLayout displayMessage=false; section>
     <#if section = "header">
@@ -16,13 +17,8 @@
             ${msg("portcullisImpersonationRefusedTitle")}
         </#if>
     <#elseif section = "form">
+        <#if !(portcullisBannerShown!false)><@pcb.banner/></#if>
         <div id="impersonating" data-mode="${portcullis.mode}">
-            <#if impersonation??>
-                <p id="portcullis-impersonation-banner" class="portcullis-banner">
-                    ${msg("portcullisImpersonationBanner", impersonation.person, impersonation.admin, impersonation.reason, impersonation.minutesLeft?c)}
-                    <#if impersonation.stopUrl??><a id="portcullis-impersonation-stop-banner" class="${(properties.kcButtonDefaultClass)!""}" href="${impersonation.stopUrl}">${msg("portcullisImpersonationStop")}</a></#if>
-                </p>
-            </#if>
             <p>
                 <#if portcullis.mode = "ended">
                     ${msg("portcullisImpersonationEnded", portcullis.person!"")}
@@ -34,12 +30,14 @@
                     ${msg("portcullisImpersonationRefused", portcullis.person!"")}
                 </#if>
             </p>
-            <#if portcullis.signInAgainUrl??>
-                <p><a id="portcullis-impersonation-sign-in-again" class="${(properties.kcButtonPrimaryClass)!""}" href="${portcullis.signInAgainUrl}">${msg("portcullisImpersonationSignInAgain")}</a></p>
-            </#if>
-            <#if portcullis.stopUrl??>
-                <p><a id="portcullis-impersonation-stop" class="${(properties.kcButtonPrimaryClass)!""}" href="${portcullis.stopUrl}">${msg("portcullisImpersonationStop")}</a></p>
-            </#if>
+            <div class="pc-actions">
+                <#if portcullis.signInAgainUrl??>
+                    <a id="portcullis-impersonation-sign-in-again" class="${(properties.kcButtonPrimaryClass)!""}" href="${portcullis.signInAgainUrl}">${msg("portcullisImpersonationSignInAgain")}</a>
+                </#if>
+                <#if portcullis.stopUrl??>
+                    <a id="portcullis-impersonation-stop" class="${(properties.kcButtonPrimaryClass)!""}" href="${portcullis.stopUrl}">${msg("portcullisImpersonationStop")}</a>
+                </#if>
+            </div>
         </div>
     </#if>
 </@layout.registrationLayout>

@@ -92,6 +92,55 @@ class ImpersonatingTemplateTest {
     }
 
     @Test
+    void bannerInFormUnderAStockLayout() throws Exception {
+        ImpersonatingPage page = ImpersonatingPage.refused("alice", STOP);
+        String html = render(page, banner("checking quota")).replaceAll("\\s+", " ");
+        assertTrue(html.contains("<main>"), html);
+        assertTrue(html.contains("id=\"portcullis-impersonation-banner\""), html);
+        assertTrue(html.contains("id=\"portcullis-impersonation-stop-banner\""), html);
+        int bannerStart = html.indexOf("id=\"portcullis-impersonation-banner\"");
+        int mainStart = html.indexOf("<main>");
+        int mainEnd = html.indexOf("</main>");
+        assertTrue(mainStart < bannerStart, "banner appears after <main>");
+        assertTrue(bannerStart < mainEnd, "banner appears inside <main>");
+        assertTrue(html.indexOf("id=\"portcullis-impersonation-banner\"")
+                == html.lastIndexOf("id=\"portcullis-impersonation-banner\""), "banner appears once only");
+    }
+
+    @Test
+    void noBannerInFormWhenTheLayoutShowedIt() throws Exception {
+        ImpersonatingPage page = ImpersonatingPage.refused("alice", STOP);
+        String layoutWithBanner = "<#macro registrationLayout displayMessage=true>"
+                + "<#global portcullisBannerShown=true>"
+                + "<h1><#nested \"header\"></h1><main><#nested \"form\"></main></#macro>";
+        Map<String, Object> attrs = new java.util.HashMap<>();
+        attrs.put(ImpersonationResource.ATTRIBUTE, page);
+        attrs.put(ImpersonationResource.BANNER, banner("checking quota"));
+        String html = NeedsStrongerTemplateTest.render(ImpersonationResource.PAGE, attrs, layoutWithBanner)
+                .replaceAll("\\s+", " ");
+        assertFalse(html.contains("id=\"portcullis-impersonation-banner\""), "no banner inside <main> when the layout showed it: " + html);
+        assertFalse(html.contains("id=\"portcullis-impersonation-stop-banner\""), html);
+    }
+
+    @Test
+    void keepsEveryHook() throws Exception {
+        for (ImpersonatingPage page : List.of(ImpersonatingPage.refused("alice", STOP),
+                ImpersonatingPage.refusedStart(STOP),
+                ImpersonatingPage.ended("alice", AGAIN),
+                ImpersonatingPage.needs("Gitea", List.of("security_key", "yubikey_cert"), "root", "alice", STOP))) {
+            String html = render(page, null).replaceAll("\\s+", " ");
+            assertTrue(html.contains("id=\"impersonating\""), "mode=" + page.getMode() + ": " + html);
+            assertTrue(html.contains("data-mode=\"" + page.getMode() + "\""), html);
+            if (page.getStopUrl() != null) {
+                assertTrue(html.contains("id=\"portcullis-impersonation-stop\""), html);
+            }
+            if (page.getSignInAgainUrl() != null) {
+                assertTrue(html.contains("id=\"portcullis-impersonation-sign-in-again\""), html);
+            }
+        }
+    }
+
+    @Test
     void neverUnescapes() throws Exception {
         String ftl = Files.readString(Path.of("src/main/resources/theme-resources/templates", ImpersonationResource.PAGE));
         assertFalse(ftl.contains("?no_esc"));

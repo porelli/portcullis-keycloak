@@ -300,4 +300,63 @@ class ImpersonationNoticeTest {
                 "url", Map.of("loginAction", "https://auth.example.com/realms/portcullis/login-actions/required-action?x=1&y=2")))
                 .replaceAll("\\s+", " ");
     }
+
+    @Test
+    void bannerInFormUnderAStockLayout() throws Exception {
+        Action a = new Action();
+        notice(twoNotices("checking quota"), new Seen()).requiredActionChallenge(a.context);
+        Instant now = Instant.parse("2026-12-22T10:00:00Z");
+        ImpersonationBanner banner = ImpersonationBanner.of(new Impersonation.Info(ImpersonationFileTest.ID, "root", "checking quota",
+                now.plusSeconds(600)), "alice", "https://people.example.com/impersonation/stop", now);
+        Map<String, Object> attrs = new java.util.HashMap<>();
+        attrs.put(ImpersonationNotice.ATTRIBUTE, a.page());
+        attrs.put("impersonation", banner);
+        attrs.put("url", Map.of("loginAction", "https://auth.example.com/realms/portcullis/login-actions/required-action?x=1&y=2"));
+        String html = NeedsStrongerTemplateTest.render(ImpersonationNotice.PAGE, attrs).replaceAll("\\s+", " ");
+        assertTrue(html.contains("<main>"), html);
+        assertTrue(html.contains("id=\"portcullis-impersonation-banner\""), html);
+        assertTrue(html.contains("id=\"portcullis-impersonation-stop-banner\""), html);
+        int bannerStart = html.indexOf("id=\"portcullis-impersonation-banner\"");
+        int mainStart = html.indexOf("<main>");
+        int mainEnd = html.indexOf("</main>");
+        assertTrue(mainStart < bannerStart, "banner appears after <main>");
+        assertTrue(bannerStart < mainEnd, "banner appears inside <main>");
+    }
+
+    @Test
+    void noBannerInFormWhenTheLayoutShowedIt() throws Exception {
+        Action a = new Action();
+        notice(twoNotices("checking quota"), new Seen()).requiredActionChallenge(a.context);
+        Instant now = Instant.parse("2026-12-22T10:00:00Z");
+        ImpersonationBanner banner = ImpersonationBanner.of(new Impersonation.Info(ImpersonationFileTest.ID, "root", "checking quota",
+                now.plusSeconds(600)), "alice", "https://people.example.com/impersonation/stop", now);
+        String layoutWithBanner = "<#macro registrationLayout displayMessage=true>"
+                + "<#global portcullisBannerShown=true>"
+                + "<h1><#nested \"header\"></h1><main><#nested \"form\"></main></#macro>";
+        Map<String, Object> attrs = new java.util.HashMap<>();
+        attrs.put(ImpersonationNotice.ATTRIBUTE, a.page());
+        attrs.put("impersonation", banner);
+        attrs.put("url", Map.of("loginAction", "https://auth.example.com/realms/portcullis/login-actions/required-action?x=1&y=2"));
+        String html = NeedsStrongerTemplateTest.render(ImpersonationNotice.PAGE, attrs, layoutWithBanner)
+                .replaceAll("\\s+", " ");
+        assertFalse(html.contains("id=\"portcullis-impersonation-banner\""), "no banner inside <main> when the layout showed it: " + html);
+        assertFalse(html.contains("id=\"portcullis-impersonation-stop-banner\""), html);
+    }
+
+    @Test
+    void keepsEveryHook() throws Exception {
+        Action a = new Action();
+        notice(twoNotices("checking quota"), new Seen()).requiredActionChallenge(a.context);
+        String html = render(a.page());
+        assertTrue(html.contains("id=\"portcullis-impersonation-notice\""), html);
+        assertTrue(html.contains("data-generic=\"false\""), html);
+        assertTrue(html.contains("class=\"pc-list portcullis-notice-lines\""), html);
+        assertTrue(html.contains("class=\"portcullis-notice-line\""), html);
+        assertTrue(html.contains("id=\"portcullis-notice-form\""), html);
+        assertTrue(html.contains("id=\"portcullis-notice-continue\""), html);
+        assertTrue(html.contains("action=\"https://auth.example.com/realms/portcullis/login-actions/required-action?x=1&amp;y=2\""), html);
+
+        String generic = render(NoticePage.generic());
+        assertTrue(generic.contains("data-generic=\"true\""), generic);
+    }
 }
