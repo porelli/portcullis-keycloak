@@ -84,6 +84,14 @@ public class TotpRegister extends UpdateTotp {
     static final String PAGE = "portcullis-totp-refused.ftl";
     static final String ATTRIBUTE = "portcullis";
 
+    /**
+     * The setup page's attribute on a replace ({@code Boolean.TRUE}; absent on
+     * an add): core's {@code login-config-totp.ftl} then ticks "Sign out other
+     * sessions" by default (a replaced app is usually a lost or compromised
+     * device). Absent = the stock box, unticked.
+     */
+    static final String REPLACE_ATTRIBUTE = "portcullisTotpReplace";
+
     /** The event details the override adds to {@code UPDATE_CREDENTIAL}. */
     static final String REPLACED = "pc_replaced";
     static final String CREDENTIAL_LABEL = Details.CREDENTIAL_USER_LABEL;
@@ -310,10 +318,11 @@ public class TotpRegister extends UpdateTotp {
 
     @Override
     public void requiredActionChallenge(RequiredActionContext context) {
-        if (refused(context, new String[1])) {
+        String[] replaceId = new String[1];
+        if (refused(context, replaceId)) {
             return;
         }
-        stockChallenge(context);
+        stockChallenge(replacing(context, replaceId[0]));
     }
 
     @Override
@@ -326,7 +335,7 @@ public class TotpRegister extends UpdateTotp {
         Set<String> before = otpIds(user);
         Set<String> added = new LinkedHashSet<>();
         try {
-            stockProcess(onSuccess(context, () -> added.add(completed(context, user, before, replaceId[0]))));
+            stockProcess(onSuccess(replacing(context, replaceId[0]), () -> added.add(completed(context, user, before, replaceId[0]))));
         } catch (Aborted a) {
             // The new credential (and any removal) must not be kept: roll back, then the refusal.
             context.getSession().getTransactionManager().setRollbackOnly();
@@ -399,6 +408,31 @@ public class TotpRegister extends UpdateTotp {
                     } catch (InvocationTargetException ex) {
                         throw ex.getCause();
                     }
+                });
+    }
+
+    /**
+     * context, with every {@code form()} carrying {@link #REPLACE_ATTRIBUTE}
+     * {@code true} when replaceId names the credential being replaced (the
+     * setup page and its re-renders after a wrong code); context itself on an
+     * add.
+     */
+    static RequiredActionContext replacing(RequiredActionContext context, String replaceId) {
+        if (replaceId == null) {
+            return context;
+        }
+        return (RequiredActionContext) Proxy.newProxyInstance(TotpRegister.class.getClassLoader(),
+                new Class<?>[] {RequiredActionContext.class}, (p, m, args) -> {
+                    Object out;
+                    try {
+                        out = m.invoke(context, args);
+                    } catch (InvocationTargetException ex) {
+                        throw ex.getCause();
+                    }
+                    if ("form".equals(m.getName()) && m.getParameterCount() == 0 && out instanceof LoginFormsProvider forms) {
+                        forms.setAttribute(REPLACE_ATTRIBUTE, Boolean.TRUE);
+                    }
+                    return out;
                 });
     }
 
