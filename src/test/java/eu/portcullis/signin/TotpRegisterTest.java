@@ -187,6 +187,7 @@ class TotpRegisterTest {
                 @Override
                 void stockChallenge(RequiredActionContext c) {
                     stockChallenged = true;
+                    c.form().setAttribute("mode", null); // as the stock challenge renders the page
                     c.challenge(null);
                 }
 
@@ -332,6 +333,46 @@ class TotpRegisterTest {
         assertEquals("Authenticator 2026-11-14 10:00:00", r.sent.get("credential_user_label"));
         assertEquals("new-otp", r.sent.get("credential_id"));
         assertEquals("Old phone", r.flow.eventDetails().get(TotpRegister.REPLACED), "still on the builder Keycloak sends");
+    }
+
+    /** The setup page knows a replace ("Sign out other sessions" ticked by default); an add leaves it stock. */
+    @Test
+    void replaceAttributeOnlyOnReplace() {
+        Action add = new Action("alice", "hwk").initiated(null);
+        add.register(ON).requiredActionChallenge(add.context);
+        assertTrue(add.stockChallenged);
+        assertTrue(add.flow.formAttributes.containsKey("mode"), "the stub rendered the form");
+        assertFalse(add.flow.formAttributes.containsKey(TotpRegister.REPLACE_ATTRIBUTE), "an add: the stock box");
+
+        Action user = new Action("alice", "inv"); // a setup link's (user) action: never a replace
+        user.register(ON).requiredActionChallenge(user.context);
+        assertTrue(user.stockChallenged);
+        assertFalse(user.flow.formAttributes.containsKey(TotpRegister.REPLACE_ATTRIBUTE));
+
+        Action rep = new Action("alice", "hwk").initiated(OWN);
+        rep.person.otp(OWN, "Old phone");
+        rep.register(ON).requiredActionChallenge(rep.context);
+        assertTrue(rep.stockChallenged);
+        assertEquals(Boolean.TRUE, rep.flow.formAttributes.get(TotpRegister.REPLACE_ATTRIBUTE));
+
+        // A wrong code's re-render on a replace keeps it (the stock post calls form() again).
+        Action wrong = new Action("alice", "hwk").initiated(OWN);
+        wrong.person.otp(OWN, "Old phone");
+        new TotpRegister((s, r) -> null, k -> null, () -> ON) {
+            @Override
+            void stockProcess(RequiredActionContext c) {
+                c.form().setAttribute("mode", null);
+                c.challenge(null);
+            }
+        }.processAction(wrong.context);
+        assertEquals(RequiredActionContext.Status.CHALLENGE, wrong.status);
+        assertEquals(Boolean.TRUE, wrong.flow.formAttributes.get(TotpRegister.REPLACE_ATTRIBUTE));
+
+        // An unknown replace id is refused before any page: no attribute, no secret.
+        Action foo = new Action("alice", "hwk").initiated("foo");
+        foo.register(ON).requiredActionChallenge(foo.context);
+        assertFalse(foo.stockChallenged);
+        assertFalse(foo.flow.formAttributes.containsKey(TotpRegister.REPLACE_ATTRIBUTE));
     }
 
     @Test
