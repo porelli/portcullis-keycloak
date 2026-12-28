@@ -20,8 +20,13 @@ import org.keycloak.timer.ScheduledTask;
  * refreshes; this ends a session made before the check existed — e.g. a
  * native-OIDC app's own session that never refreshes, or an SSO session
  * that is never reused. The accounts walked are the realm's users Keycloak
- * stores without a link to the directory (a small set: normally only the
- * service accounts); a directory person is never loaded. While the realm has
+ * stores without a link to the directory, service accounts left out (they
+ * pass {@link DirectoryOnly#of} while their client has them on; normally
+ * the set is empty); a directory person is never loaded. Each run pages
+ * through all of them by id (keyset, {@link #PAGE} a page) up to
+ * {@link #MAX_PER_RUN}; past that bound it logs a WARN and the next run
+ * continues after the last account it reached (then wraps to the start),
+ * so every account is swept within a few runs however many there are. While the realm has
  * no directory ({@link DirectoryOnly#directoryId} null: a broken realm,
  * nobody signs in or refreshes) it ends nothing and logs an ERROR each run.
  * The master realm is never touched.
@@ -31,16 +36,25 @@ public final class DirectoryOnlySweep implements ScheduledTask {
 
     public static final String TASK_NAME = "portcullis-directory-sweep";
     public static final long INTERVAL_MS = 30_000;
-    /** At most this many accounts a run (the rest next run). */
-    static final int MAX_ACCOUNTS = 1000;
+    /** Accounts read per query. */
+    static final int PAGE = 500;
+    /** At most this many accounts a run: the next run continues after the last. */
+    static final int MAX_PER_RUN = 20_000;
+
+    /** Where the next run starts (the last id a run reached at its bound), null = the start. Per node: a node that didn't run last starts over. */
+    private static volatile String resumeAfter;
 
     /** Keycloak's calls (a test gives its own). */
     interface Ops {
         /** The realm the check guards, or null. */
         RealmModel realm(KeycloakSession s);
 
-        /** Ids of the realm's stored users whose federation link isn't directoryId (none included), at most max. */
-        List<String> unlinked(KeycloakSession s, RealmModel r, String directoryId, int max);
+        /**
+         * Ids, ascending, of the realm's stored users whose federation link
+         * isn't directoryId (none included) and that aren't service
+         * accounts, greater than after (null = from the first), at most max.
+         */
+        List<String> unlinked(KeycloakSession s, RealmModel r, String directoryId, String after, int max);
 
         UserModel user(KeycloakSession s, RealmModel r, String id);
 
@@ -57,14 +71,19 @@ public final class DirectoryOnlySweep implements ScheduledTask {
         }
 
         @Override
-        public List<String> unlinked(KeycloakSession s, RealmModel r, String directoryId, int max) {
-            return s.getProvider(JpaConnectionProvider.class).getEntityManager()
+        public List<String> unlinked(KeycloakSession s, RealmModel r, String directoryId, String after, int max) {
+            var q = s.getProvider(JpaConnectionProvider.class).getEntityManager()
                     .createQuery("select u.id from UserEntity u where u.realmId = :realm"
-                            + " and (u.federationLink is null or u.federationLink <> :directory) order by u.id", String.class)
+                            + " and (u.federationLink is null or u.federationLink <> :directory)"
+                            + " and u.serviceAccountClientLink is null"
+                            + (after == null ? "" : " and u.id > :after")
+                            + " order by u.id", String.class)
                     .setParameter("realm", r.getId())
-                    .setParameter("directory", directoryId)
-                    .setMaxResults(max)
-                    .getResultList();
+                    .setParameter("directory", directoryId);
+            if (after != null) {
+                q.setParameter("after", after);
+            }
+            return q.setMaxResults(max).getResultList();
         }
 
         @Override
@@ -86,13 +105,26 @@ public final class DirectoryOnlySweep implements ScheduledTask {
     };
 
     private final Ops ops;
+    private final int page;
+    private final int maxPerRun;
 
     public DirectoryOnlySweep() {
         this(KEYCLOAK);
     }
 
     DirectoryOnlySweep(Ops ops) {
+        this(ops, PAGE, MAX_PER_RUN);
+    }
+
+    DirectoryOnlySweep(Ops ops, int page, int maxPerRun) {
         this.ops = ops;
+        this.page = page;
+        this.maxPerRun = maxPerRun;
+    }
+
+    /** Tests: forget where the last run stopped. */
+    static void resetCursor() {
+        resumeAfter = null;
     }
 
     @Override
@@ -112,18 +144,38 @@ public final class DirectoryOnlySweep implements ScheduledTask {
                     realm.getName(), DirectoryOnly.PROVIDER_NAME);
             return;
         }
-        List<String> ids;
-        try {
-            ids = ops.unlinked(s, realm, directory, MAX_ACCOUNTS);
-        } catch (RuntimeException e) {
-            LOG.warnf("portcullis: the directory sweep couldn't list the accounts (%s); retried next run", e.getClass().getSimpleName());
-            return;
-        }
-        for (String id : ids) {
+        String after = resumeAfter;
+        int done = 0;
+        while (true) {
+            int want = Math.min(page, maxPerRun - done);
+            List<String> ids;
             try {
-                sweep(s, realm, id);
+                ids = ops.unlinked(s, realm, directory, after, want);
             } catch (RuntimeException e) {
-                LOG.warnf("portcullis: the directory sweep of one account failed (%s); retried next run", e.getClass().getSimpleName());
+                // resumeAfter kept: the next run retries from where this one started.
+                LOG.warnf("portcullis: the directory sweep couldn't list the accounts (%s); retried next run", e.getClass().getSimpleName());
+                return;
+            }
+            for (String id : ids) {
+                try {
+                    sweep(s, realm, id);
+                } catch (RuntimeException e) {
+                    LOG.warnf("portcullis: the directory sweep of one account failed (%s); retried next run", e.getClass().getSimpleName());
+                }
+            }
+            done += ids.size();
+            if (!ids.isEmpty()) {
+                after = ids.get(ids.size() - 1);
+            }
+            if (ids.size() < want) {
+                resumeAfter = null; // the end: the next run starts over
+                return;
+            }
+            if (done >= maxPerRun) {
+                resumeAfter = after;
+                LOG.warnf("portcullis: the directory sweep checked %d accounts that aren't in the directory this run (its bound); the next run continues after them",
+                        done);
+                return;
             }
         }
     }

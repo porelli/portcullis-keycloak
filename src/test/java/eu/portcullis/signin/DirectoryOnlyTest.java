@@ -16,6 +16,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.keycloak.authentication.FlowStatus;
 import org.keycloak.events.Details;
@@ -342,7 +343,7 @@ class DirectoryOnlyTest {
 
     // ── the session sweep ──
 
-    static final class Sweep implements DirectoryOnlySweep.Ops {
+    static class Sweep implements DirectoryOnlySweep.Ops {
         final Flow f = new Flow();
         RealmModel realm = f.realm;
         final List<String> ids = new ArrayList<>();
@@ -362,10 +363,24 @@ class DirectoryOnlyTest {
             return realm;
         }
 
+        /** Each query: [after, max]. */
+        final List<String> queries = new ArrayList<>();
+
+        /** The keyset query over ids (string order, as the database's). */
         @Override
-        public List<String> unlinked(KeycloakSession s, RealmModel r, String directoryId, int max) {
+        public List<String> unlinked(KeycloakSession s, RealmModel r, String directoryId, String after, int max) {
             askedDirectory = directoryId;
-            return ids;
+            queries.add(after + "," + max);
+            return ids.stream().sorted().filter(id -> after == null || id.compareTo(after) > 0).limit(max).toList();
+        }
+
+        /** count Keycloak-local shadows a###, one session each. */
+        void shadows(int count) {
+            for (int i = 0; i < count; i++) {
+                Flow.Person p = f.person(String.format("a%03d", i), String.format("shadow%03d", i));
+                p.fake.ret("getFederationLink", null);
+                account(p.model, "s-" + p.model.getId());
+            }
         }
 
         @Override
@@ -385,6 +400,69 @@ class DirectoryOnlyTest {
         public void logOut(KeycloakSession s, RealmModel r, UserSessionModel us) {
             loggedOut.add(us.getId());
         }
+    }
+
+    @BeforeEach
+    void freshCursor() {
+        DirectoryOnlySweep.resetCursor();
+    }
+
+    @Test
+    void sweepPagesThroughEveryAccountInOneRun() {
+        // Security review: a fixed first page would never reach the accounts past it.
+        Sweep w = new Sweep();
+        w.shadows(25);
+        new DirectoryOnlySweep(w, 4, 100).run(null);
+        assertEquals(25, w.loggedOut.size(), "every account past the first page is swept too");
+        assertEquals("null,4", w.queries.get(0));
+        assertEquals("a003,4", w.queries.get(1), "keyset: after the last id of the page before");
+        assertEquals(7, w.queries.size(), "pages until a short one");
+        w.loggedOut.clear();
+        w.queries.clear();
+        new DirectoryOnlySweep(w, 4, 100).run(null);
+        assertEquals("null,4", w.queries.get(0), "the next run starts over");
+    }
+
+    @Test
+    void sweepAtItsBoundContinuesNextRunAndWraps() {
+        Sweep w = new Sweep();
+        w.shadows(25);
+        DirectoryOnlySweep sweep = new DirectoryOnlySweep(w, 4, 10);
+        sweep.run(null);
+        assertEquals(10, w.loggedOut.size(), "at most the bound a run");
+        assertEquals(List.of("null,4", "a003,4", "a007,2"), w.queries, "the last query asks only up to the bound");
+        w.queries.clear();
+        sweep.run(null);
+        assertEquals(20, w.loggedOut.size(), "the next run continues after the last account reached");
+        assertEquals("a009,4", w.queries.get(0));
+        w.queries.clear();
+        sweep.run(null);
+        assertEquals(25, w.loggedOut.size(), "then the rest");
+        assertEquals("a019,4", w.queries.get(0));
+        w.queries.clear();
+        sweep.run(null);
+        assertEquals("null,4", w.queries.get(0), "then it wraps to the start");
+    }
+
+    @Test
+    void aFailedListingKeepsTheCursor() {
+        Sweep w = new Sweep();
+        w.shadows(12);
+        DirectoryOnlySweep sweep = new DirectoryOnlySweep(w, 4, 8);
+        sweep.run(null);
+        Sweep failing = new Sweep() {
+            @Override
+            public List<String> unlinked(KeycloakSession s, RealmModel r, String directoryId, String after, int max) {
+                queries.add(after + "," + max);
+                throw new IllegalStateException("database");
+            }
+        };
+        new DirectoryOnlySweep(failing, 4, 8).run(null);
+        assertEquals(List.of("a007,4"), failing.queries);
+        w.queries.clear();
+        sweep.run(null);
+        assertEquals("a007,4", w.queries.get(0), "retried from where it stood");
+        assertEquals(12, w.loggedOut.size());
     }
 
     @Test

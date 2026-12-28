@@ -1700,6 +1700,30 @@ def directory_main():
               and (body or {}).get("error_description") == NOT_IN_DIRECTORY,
               f"directory: mallory's direct grant answers 400 invalid_grant with the text (got {st} {body})")
         check("no-store" in (hdr.get("Cache-Control") or ""), "directory: the direct grant answer is no-store")
+        # Security review: without the password the answer never tells a
+        # Keycloak-local account from a directory person or from nobody (the
+        # check runs after the credential steps).
+        seen = len(refused_events("mallory", started))
+        answers = {}
+        for who in ("mallory", "alice", "nobody-here"):
+            st, _, body = raw("POST", f"{KC}/realms/{REALM}/protocol/openid-connect/token",
+                              {"grant_type": "password", "client_id": "admin-cli", "username": who,
+                               "password": secrets.token_urlsafe(18), "scope": "openid"})
+            answers[who] = (st, body)
+        check(len(set(json.dumps(a, sort_keys=True) for a in answers.values())) == 1
+              and (answers["mallory"][1] or {}).get("error") == "invalid_grant"
+              and (answers["mallory"][1] or {}).get("error_description") != NOT_IN_DIRECTORY,
+              f"directory: a wrong password answers the same for a local account, a directory person and nobody ({answers})")
+        check(len(refused_events("mallory", started)) == seen, "directory: a wrong password never reaches the check (no not_in_directory)")
+        texts = {}
+        for who in ("mallory", "nobody-here"):
+            pg = browser.new_context().new_page()
+            password_sign_in(pg, who, secrets.token_urlsafe(18))
+            pg.wait_for_load_state("domcontentloaded")
+            pg.wait_for_timeout(1000)
+            texts[who] = "Invalid username or password" in pg.content() and NOT_IN_DIRECTORY not in pg.inner_text("body")
+            pg.context.close()
+        check(all(texts.values()), f"directory: a wrong password's sign-in page is Keycloak's generic one for both ({texts})")
 
         ctx = browser.new_context()
         pg = ctx.new_page()
