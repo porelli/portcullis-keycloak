@@ -482,6 +482,26 @@ class DirectoryOnlyTest {
     }
 
     @Test
+    void aServiceAccountWhoseClientIsGoneOrOffIsSwept() {
+        // Security review: the listing never leaves out more than DirectoryOnly.of accepts.
+        Sweep w = new Sweep();
+        Flow.Person off = w.f.person("u-off", "service-account-off");
+        off.fake.ret("getFederationLink", null).ret("getServiceAccountClientLink", "c-off");
+        w.f.clients.put("c-off", Fake.named("off").ret("isServiceAccountsEnabled", false).as(ClientModel.class));
+        Flow.Person gone = w.f.person("u-gone", "service-account-gone");
+        gone.fake.ret("getFederationLink", null).ret("getServiceAccountClientLink", "c-deleted");
+        Flow.Person on = w.f.person("u-on", "service-account-on");
+        on.fake.ret("getFederationLink", null).ret("getServiceAccountClientLink", "c-on");
+        w.f.clients.put("c-on", Fake.named("on").ret("isServiceAccountsEnabled", true).as(ClientModel.class));
+        w.account(off.model, "s-off");
+        w.account(gone.model, "s-gone");
+        w.account(on.model, "s-on");
+        new DirectoryOnlySweep(w).run(null);
+        assertEquals(List.of("s-gone", "s-off"), w.loggedOut.stream().sorted().toList(),
+                "service accounts off or of a deleted client are refused and swept; one that is on keeps its session");
+    }
+
+    @Test
     void sweepEndsNothingOutsidePortcullisOrWithoutADirectory() {
         Sweep w = new Sweep();
         w.account(shadow(w.f).model, "s1");

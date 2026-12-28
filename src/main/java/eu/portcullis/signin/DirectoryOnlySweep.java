@@ -20,9 +20,10 @@ import org.keycloak.timer.ScheduledTask;
  * refreshes; this ends a session made before the check existed — e.g. a
  * native-OIDC app's own session that never refreshes, or an SSO session
  * that is never reused. The accounts walked are the realm's users Keycloak
- * stores without a link to the directory, service accounts left out (they
- * pass {@link DirectoryOnly#of} while their client has them on; normally
- * the set is empty); a directory person is never loaded. Each run pages
+ * stores without a link to the directory — service accounts included: the
+ * query never excludes more than {@link DirectoryOnly#of} accepts, which
+ * decides each one (a service account whose client is gone or has service
+ * accounts off is refused and swept); a directory person is never loaded. Each run pages
  * through all of them by id (keyset, {@link #PAGE} a page) up to
  * {@link #MAX_PER_RUN}; past that bound it logs a WARN and the next run
  * continues after the last account it reached (then wraps to the start),
@@ -51,8 +52,8 @@ public final class DirectoryOnlySweep implements ScheduledTask {
 
         /**
          * Ids, ascending, of the realm's stored users whose federation link
-         * isn't directoryId (none included) and that aren't service
-         * accounts, greater than after (null = from the first), at most max.
+         * isn't directoryId (none included; service accounts too),
+         * greater than after (null = from the first), at most max.
          */
         List<String> unlinked(KeycloakSession s, RealmModel r, String directoryId, String after, int max);
 
@@ -75,7 +76,6 @@ public final class DirectoryOnlySweep implements ScheduledTask {
             var q = s.getProvider(JpaConnectionProvider.class).getEntityManager()
                     .createQuery("select u.id from UserEntity u where u.realmId = :realm"
                             + " and (u.federationLink is null or u.federationLink <> :directory)"
-                            + " and u.serviceAccountClientLink is null"
                             + (after == null ? "" : " and u.id > :after")
                             + " order by u.id", String.class)
                     .setParameter("realm", r.getId())
