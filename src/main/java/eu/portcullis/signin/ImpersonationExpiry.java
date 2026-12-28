@@ -114,6 +114,11 @@ public final class ImpersonationExpiry implements ScheduledTask {
      * has no request — the session is removed outright in another one.
      */
     static void logOutAlone(KeycloakSessionFactory factory, String realmId, String sessionId, boolean offline) {
+        logOutAlone(factory, realmId, sessionId, offline, "an impersonated session");
+    }
+
+    /** {@link #logOutAlone(KeycloakSessionFactory, String, String, boolean)}; what names the session in the warning. */
+    static void logOutAlone(KeycloakSessionFactory factory, String realmId, String sessionId, boolean offline, String what) {
         try {
             KeycloakModelUtils.runJobInTransaction(factory, ks -> {
                 RealmModel realm = ks.realms().getRealm(realmId);
@@ -128,7 +133,7 @@ public final class ImpersonationExpiry implements ScheduledTask {
                 }
             });
         } catch (RuntimeException e) {
-            LOG.warnf("portcullis: the backchannel logout of an impersonated session failed (%s); removing the session",
+            LOG.warnf("portcullis: the backchannel logout of %s failed (%s); removing the session", what,
                     e.getClass().getSimpleName());
             KeycloakModelUtils.runJobInTransaction(factory, ks -> {
                 RealmModel realm = ks.realms().getRealm(realmId);

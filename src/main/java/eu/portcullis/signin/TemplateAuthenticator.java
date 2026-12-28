@@ -139,6 +139,14 @@ public class TemplateAuthenticator implements Authenticator {
         }
         boolean impersonated = guard.verdict() == ImpersonationGuard.Verdict.ALLOW;
         UserModel user = context.getUser();
+        // Defence in depth (contract §8.1 "Directory people only"): every flow runs
+        // portcullis-directory-only right after the account is known; a flow
+        // that lost that step still never ends with an account the directory
+        // doesn't hold.
+        if (user != null && DirectoryOnly.of(context.getRealm(), user) == DirectoryOnly.Kind.REFUSED) {
+            DirectoryOnly.refuse(context, user, TemplateAuthenticatorFactory.PROVIDER_ID);
+            return;
+        }
         String stepUser = authSession.getAuthNote(USER_NOTE);
         if (stepUser != null && (user == null || !stepUser.equals(user.getId()))) {
             LOG.infof("portcullis: sign-in to %s refused: the account changed during a sign-in step", clientId);

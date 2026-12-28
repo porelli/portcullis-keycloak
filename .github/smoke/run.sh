@@ -22,11 +22,18 @@
 #   run.sh totp     "authenticator codes": the CONFIGURE_TOTP override, a
 #                   code after a password, pc_method=totp, the replay refusal
 #                   (pyotp, .github/smoke/requirements-totp.txt)
-#   run.sh outage   "the user directory unavailable" (contract §8.1): an LDAP
-#                   server (GLAUTH_IMAGE, pinned; signin.py writes its config
-#                   and starts / stops it) on a network of its own with
-#                   Keycloak; the realm gets an LDAP federation like core's
-#                   (NO_CACHE, READ_ONLY, removeInvalidUsers, 5 s timeouts)
+#   run.sh outage   "the user directory unavailable" (contract §8.1): the
+#                   LDAP server stopped and started again
+#   run.sh directory
+#                   "directory people only" (contract §8.1): Keycloak-local
+#                   accounts refused, refresh refused and sessions ended
+#                   once a person's account stops being the directory's
+#
+# Every mode's people are LDAP people (contract §8.1 "Directory people
+# only": the extension signs in nobody else): an LDAP server (GLAUTH_IMAGE,
+# pinned; signin.py writes its config and starts / stops it) on a network of
+# its own with Keycloak, and the realm gets an LDAP federation named lldap
+# like core's (NO_CACHE, READ_ONLY, removeInvalidUsers, 5 s timeouts).
 #
 # Every mode starts Keycloak with --features-disabled=impersonation, as core
 # does (contract §8 "Stock impersonation off").
@@ -84,7 +91,12 @@ make_leaf() {
   rm -f "$out.key" "$out.req" "$out.ext"
 }
 
-extra=()
+export SMOKE_NET=smoke-$MODE-$$ SMOKE_LDAP_CONTAINER=smoke-ldap-$$ SMOKE_LDAP_DIR
+export GLAUTH_IMAGE=${GLAUTH_IMAGE:-docker.io/glauth/glauth:v2.5.5@sha256:075172abb6bbb675994c426c9f0eddd010cabb3a93dd44c45956e1bb206c5590}
+SMOKE_LDAP_DIR=$(mktemp -d)
+chmod 755 "$SMOKE_LDAP_DIR"
+docker network create "$SMOKE_NET" >/dev/null
+extra=(--network "$SMOKE_NET")
 if [ "$MODE" = x509 ]; then
   PKI=$(mktemp -d)
   chmod 755 "$PKI"
@@ -120,8 +132,8 @@ if [ "$MODE" = x509 ]; then
   # headers trusted only from the proxy's address (here: the bridge's
   # gateway, where the published port's connections come from), the
   # truststore directory and the CRL cache time.
-  trusted=${SMOKE_PROXY_TRUSTED:-$(docker network inspect bridge -f '{{(index .IPAM.Config 0).Gateway}}')}
-  extra=(--add-host=vault:host-gateway
+  trusted=${SMOKE_PROXY_TRUSTED:-$(docker network inspect "$SMOKE_NET" -f '{{(index .IPAM.Config 0).Gateway}}')}
+  extra+=(--add-host=vault:host-gateway
     -v "$PKI/truststore:/opt/keycloak/conf/truststores/portcullis:ro")
   kc_args=(--proxy-headers=xforwarded "--proxy-trusted-addresses=$trusted"
     --spi-x509cert-lookup--provider=traefik
@@ -130,19 +142,13 @@ if [ "$MODE" = x509 ]; then
   echo "x509 kinds: proxy headers trusted from $trusted"
 elif [ "$MODE" = totp ]; then
   export PORTCULLIS_SIGNIN_URL=http://localhost:18081/signin
-  extra=(-e PORTCULLIS_SIGNIN_URL)
+  extra+=(-e PORTCULLIS_SIGNIN_URL)
   kc_args=()
 elif [ "$MODE" = outage ]; then
-  export SMOKE_NET=smoke-outage-$$ SMOKE_LDAP_CONTAINER=smoke-ldap-$$ SMOKE_LDAP_DIR
-  export GLAUTH_IMAGE=${GLAUTH_IMAGE:-docker.io/glauth/glauth:v2.5.5@sha256:075172abb6bbb675994c426c9f0eddd010cabb3a93dd44c45956e1bb206c5590}
-  SMOKE_LDAP_DIR=$(mktemp -d)
-  chmod 755 "$SMOKE_LDAP_DIR"
-  docker network create "$SMOKE_NET" >/dev/null
-  extra=(--network "$SMOKE_NET")
   kc_args=(--log-level=INFO,org.keycloak.authentication:debug,eu.portcullis.signin.DirectoryOutage:debug,eu.portcullis.signin.DirectoryOutageCookies:debug)
 elif [ "$MODE" = impersonation ]; then
   export PORTCULLIS_PORTAL_URL=http://localhost:18081/portal/ PORTCULLIS_SIGNIN_URL=http://localhost:18081/signin
-  extra=(-e PORTCULLIS_PORTAL_URL -e PORTCULLIS_SIGNIN_URL)
+  extra+=(-e PORTCULLIS_PORTAL_URL -e PORTCULLIS_SIGNIN_URL)
   kc_args=()
 else
   kc_args=()
@@ -166,7 +172,7 @@ if ! curl -fsS -o /dev/null "$KC_URL/realms/portcullis/.well-known/openid-config
   exit 1
 fi
 rc=0
-if [ "$MODE" = x509 ] || [ "$MODE" = impersonation ] || [ "$MODE" = totp ] || [ "$MODE" = outage ]; then
+if [ "$MODE" = x509 ] || [ "$MODE" = impersonation ] || [ "$MODE" = totp ] || [ "$MODE" = outage ] || [ "$MODE" = directory ]; then
   "$PYTHON" "$here/signin.py" "$MODE" || rc=$?
 else
   "$PYTHON" "$here/signin.py" || rc=$?

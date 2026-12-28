@@ -157,7 +157,7 @@ jobs:
     env:
       # Contract §8.1 / plan D5: every provider id the extension ships so far
       # (space separated). The smoke run checks Keycloak lists each one.
-      PROVIDER_IDS: "webauthn-register-passwordless webauthn-register portcullis-security-key portcullis-device-passkey portcullis-passkey-store portcullis-reclassify portcullis-passkey portcullis-condition-passkey-kind portcullis-method portcullis-password-form portcullis-x509 portcullis-fresh auth-cookie portcullis-template portcullis-impersonate portcullis-impersonation portcullis-impersonation-expiry portcullis-impersonation-notice portcullis-otp CONFIGURE_TOTP portcullis-let-through portcullis-directory-outage"
+      PROVIDER_IDS: "webauthn-register-passwordless webauthn-register portcullis-security-key portcullis-device-passkey portcullis-passkey-store portcullis-reclassify portcullis-passkey portcullis-condition-passkey-kind portcullis-method portcullis-password-form portcullis-x509 portcullis-fresh auth-cookie portcullis-template portcullis-impersonate portcullis-impersonation portcullis-impersonation-expiry portcullis-impersonation-notice portcullis-otp CONFIGURE_TOTP portcullis-let-through portcullis-directory-outage portcullis-directory-only portcullis-directory-sweep"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -336,6 +336,22 @@ jobs:
           IMAGE: portcullis-keycloak:smoke
           PYTHON: /tmp/smoke-venv/bin/python
         run: bash .github/smoke/run.sh outage
+
+      # "directory people only" (contract §8.1): Keycloak-local accounts
+      # (made before the federation is on; one has a directory person's
+      # username) get the error page and a LOGIN_ERROR not_in_directory at
+      # their password sign-in, and 400 invalid_grant at the direct grant; a
+      # directory person signs in and refreshes, a service account gets
+      # client-credentials tokens; once the directory's accounts are
+      # unlinked, the refresh answers 400 invalid_grant and the sweep ends
+      # the sessions within 70 s; no password in the log, no error naming
+      # portcullis. Every mode's people are LDAP people (glauth, a
+      # federation named lldap like core's).
+      - name: directory people only
+        env:
+          IMAGE: portcullis-keycloak:smoke
+          PYTHON: /tmp/smoke-venv/bin/python
+        run: bash .github/smoke/run.sh directory
 
       # Both platforms, never pushed: every run checks the arm64 image
       # builds. Main's publishing runs write the layer cache (mode=max:

@@ -269,7 +269,12 @@ class ImpersonationResourceTest {
             s.file(ID, "sam", "sid-root", "alice");
         });
         refused("admin not in lldap_admin", "isn't in lldap_admin", s -> s.root.fake.on("getGroupsStream", a -> Stream.of()));
+        refused("admin a Keycloak-local account", "administrator's account isn't in the directory", s -> s.root.fake.ret("getFederationLink", null));
+        refused("admin linked to another provider", "administrator's account isn't in the directory",
+                s -> s.root.fake.ret("getFederationLink", "ldap-other"));
         refused("target unknown", "doesn't exist", s -> s.file(ID, "root", "sid-root", "nobody"));
+        refused("target a Keycloak-local account", "person's account isn't in the directory", s -> s.alice.fake.ret("getFederationLink", null));
+        refused("the realm has no directory", "isn't in the directory", s -> s.f.directories.clear());
         refused("target disabled", "is disabled", s -> s.alice.fake.ret("isEnabled", false));
         refused("target a service account", "service account", s -> s.alice.fake.ret("getServiceAccountClientLink", "client-1"));
         refused("target portcullis-x", "can't be signed in as", s -> {

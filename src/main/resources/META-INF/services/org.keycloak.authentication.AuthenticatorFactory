@@ -6,3 +6,4 @@ eu.portcullis.signin.PasswordFormFactory
 eu.portcullis.signin.X509AuthenticatorFactory
 eu.portcullis.signin.TemplateAuthenticatorFactory
 eu.portcullis.signin.OtpAuthenticatorFactory
+eu.portcullis.signin.DirectoryOnlyAuthenticatorFactory

@@ -270,11 +270,17 @@ public final class ImpersonationResource implements RealmResourceProvider {
         if (!inAdminGroup(admin)) {
             return refuse(id, p.admin() + " isn't in " + ADMIN_GROUP, adminSession);
         }
+        if (DirectoryOnly.of(realm, admin) != DirectoryOnly.Kind.PERSON) {
+            return refuse(id, "the administrator's account isn't in the directory", adminSession);
+        }
 
         UserModel target = session.users().getUserByUsername(realm, p.target());
         String why = targetRefusal(target, p);
         if (why != null) {
             return refuse(id, why, adminSession);
+        }
+        if (DirectoryOnly.of(realm, target) != DirectoryOnly.Kind.PERSON) {
+            return refuse(id, "the person's account isn't in the directory", adminSession);
         }
         String executions = computeExecutions(realm, adminSession, p.fresh(), p.freshAt());
         if (executions == null) {
