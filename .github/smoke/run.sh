@@ -157,9 +157,17 @@ else
 fi
 kc_args+=(--features-disabled=impersonation,ciba,token-exchange-standard)
 
+# The LDAP pool as installs run it: core's compose and chart give Keycloak
+# -Dcom.sun.jndi.ldap.connect.pool.timeout=10000 (idle pooled connections
+# dropped after 10 s). It is a JVM property: Keycloak 26.8.1's LDAP
+# component has no setting for it (LDAPContextManager reads only
+# connectionPooling). pool.debug=fine logs each pooled connection's
+# create / use / expire / remove to stderr, shown only on a failure.
+export JAVA_OPTS_APPEND="-Dcom.sun.jndi.ldap.connect.pool.timeout=10000 -Dcom.sun.jndi.ldap.connect.pool.debug=fine"
+
 docker rm -f "$KC_CONTAINER" >/dev/null 2>&1 || true
 docker run -d --name "$KC_CONTAINER" -p "127.0.0.1:$KC_PORT:8080" \
-  -e KC_BOOTSTRAP_ADMIN_USERNAME -e KC_BOOTSTRAP_ADMIN_PASSWORD \
+  -e KC_BOOTSTRAP_ADMIN_USERNAME -e KC_BOOTSTRAP_ADMIN_PASSWORD -e JAVA_OPTS_APPEND \
   -v "$root/src/test/resources/smoke-realm.json:/opt/keycloak/data/import/portcullis.json:ro" \
   -v "$HUB_DATA:/hub-data:ro" \
   ${extra[@]+"${extra[@]}"} \
@@ -188,7 +196,19 @@ if [ "$rc" = 0 ] && [ "$MODE" = outage ] && ! docker logs "$KC_CONTAINER" 2>&1 |
   echo "::error::the LDAP reply watch isn't the federation's socket factory (no line from it in Keycloak's log)"
   rc=1
 fi
-if [ "$rc" != 0 ] && [ -z "${SMOKE_KEEP:-}" ]; then
-  docker logs "$KC_CONTAINER" 2>&1 | grep -E "portcullis|ERROR|WARN|ldap|LDAP|Selections when trying|invoke authenticator|x509|X509|certificate|impersonat" | tail -150
+# On a failure, everything needed to tell why (never to make a check pass):
+# the refusals Keycloak logged (an impersonation start names its reason),
+# LDAP unavailability, then Keycloak's and the LDAP server's full logs.
+if [ "$rc" != 0 ]; then
+  echo "── smoke $MODE failed: Keycloak's refusals and LDAP errors ──"
+  docker logs "$KC_CONTAINER" 2>&1 | grep -E "portcullis: impersonation .* refused|refused|StorageUnavailable|LDAP server is unavailable|CommunicationException|Connection closed|connection closed" || echo "(none logged)"
+  echo "::group::Keycloak's full log ($KC_CONTAINER)"
+  docker logs "$KC_CONTAINER" 2>&1 || true
+  echo "::endgroup::"
+  if [ -n "${SMOKE_LDAP_CONTAINER:-}" ]; then
+    echo "::group::the LDAP server's full log ($SMOKE_LDAP_CONTAINER)"
+    docker logs "$SMOKE_LDAP_CONTAINER" 2>&1 || echo "(the LDAP server's container is gone)"
+    echo "::endgroup::"
+  fi
 fi
 exit "$rc"
