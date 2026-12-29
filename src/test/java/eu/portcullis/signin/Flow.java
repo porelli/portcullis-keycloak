@@ -72,6 +72,8 @@ final class Flow {
     final Map<String, UserModel> users = new HashMap<>();
     final Map<String, UserModel> emails = new HashMap<>();
     final List<String> eventErrors = new ArrayList<>();
+    /** The event's type at each error (Keycloak's error() then appends _ERROR). */
+    final List<org.keycloak.events.EventType> eventTypes = new ArrayList<>();
     /** The event's details at each error (a LOGIN_ERROR as Keycloak would send it). */
     final List<Map<String, String>> errorDetails = new ArrayList<>();
     /** The request's HTTP headers. */
@@ -82,6 +84,8 @@ final class Flow {
     List<org.keycloak.authentication.AuthenticationSelectionOption> selections;
     FlowStatus status;
     AuthenticationFlowError error;
+    /** The response forceChallenge was given (the fake forms answer null). */
+    Object challenge;
     String page;
     /** The status createErrorPage was given. */
     Object errorStatus;
@@ -103,6 +107,25 @@ final class Flow {
     String rootId = "root-1";
     /** The user sessions Keycloak knows, by id (session.sessions().getUserSession). */
     final Map<String, UserSessionModel> userSessions = new HashMap<>();
+
+    /** The id of the realm's directory (core's LDAP provider {@code lldap}); the people's federation link by default. */
+    static final String DIRECTORY = "ldap-lldap";
+    /** The realm's user-storage components (default: the one {@code lldap} LDAP provider). */
+    final List<org.keycloak.component.ComponentModel> directories = new ArrayList<>(List.of(component(DIRECTORY, "lldap", "ldap")));
+    /** The realm's clients by Keycloak id (for service accounts). */
+    final Map<String, ClientModel> clients = new HashMap<>();
+    /** The realm's direct grant flow binding (null: none). */
+    AuthenticationFlowModel directGrantFlow;
+
+    static org.keycloak.component.ComponentModel component(String id, String name, String providerId) {
+        org.keycloak.component.ComponentModel c = new org.keycloak.component.ComponentModel();
+        c.setId(id);
+        c.setName(name);
+        c.setProviderId(providerId);
+        c.setProviderType(DirectoryOnly.STORAGE);
+        c.setParentId("realm-1");
+        return c;
+    }
 
     final RealmModel realm;
     final KeycloakSession session;
@@ -129,6 +152,10 @@ final class Flow {
                 .on("isBruteForceProtected", a -> bruteForceProtected)
                 .on("isLoginWithEmailAllowed", a -> !emails.isEmpty())
                 .on("getWebAuthnPolicyPasswordless", a -> new WebAuthnPolicy())
+                .on("getComponentsStream", a -> a.length == 2 && "realm-1".equals(a[0]) && DirectoryOnly.STORAGE.equals(a[1])
+                        ? directories.stream() : java.util.stream.Stream.empty())
+                .on("getClientById", a -> clients.get((String) a[0]))
+                .on("getDirectGrantFlow", a -> directGrantFlow)
                 .on("getAuthenticationFlowsStream", a -> flows.keySet().stream().sorted().map(id -> {
                     AuthenticationFlowModel m = new AuthenticationFlowModel();
                     m.setId(id);
@@ -243,6 +270,7 @@ final class Flow {
             @Override
             public void error(String e) {
                 eventErrors.add(e);
+                eventTypes.add(getEvent().getType());
                 Map<String, String> d = getEvent().getDetails();
                 errorDetails.add(d == null ? Map.of() : new HashMap<>(d));
             }
@@ -295,7 +323,11 @@ final class Flow {
                     return null;
                 })
                 .on("challenge", a -> status = FlowStatus.CHALLENGE)
-                .on("forceChallenge", a -> status = FlowStatus.FORCE_CHALLENGE)
+                .on("forceChallenge", a -> {
+                    status = FlowStatus.FORCE_CHALLENGE;
+                    challenge = a[0];
+                    return null;
+                })
                 .on("failureChallenge", a -> {
                     status = FlowStatus.FAILURE_CHALLENGE;
                     error = (AuthenticationFlowError) a[0];
@@ -383,6 +415,7 @@ final class Flow {
                     .as(SubjectCredentialManager.class);
             fake = Fake.named("user " + username)
                     .ret("getId", id)
+                    .ret("getFederationLink", DIRECTORY)
                     .ret("getUsername", username)
                     .ret("isEnabled", true)
                     .ret("credentialManager", manager);

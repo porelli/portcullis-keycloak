@@ -74,6 +74,10 @@ log has no error naming portcullis and never the reason.
 `signin.py outage` is the smoke step "directory outage" (contract §8.1 "The
 user directory unavailable"), see outage_main.
 
+`signin.py directory` is the smoke step "directory people only" (contract
+§8.1 "Directory people only"), see directory_main. Every mode's people come
+from LDAP (directory(): glauth and a federation named lldap like core's).
+
 `signin.py totp` is the smoke step "authenticator codes" (contract §8.1
 "Authenticator-app codes"), see totp_main: the CONFIGURE_TOTP override, the
 code after a password, pc_method=totp, a re-authentication without the code,
@@ -185,15 +189,41 @@ def introspector(token):
     return "smoke-introspect", secret
 
 
+# The realm's directory: {name: (uidNumber, password)}, svc the bind account (directory()).
+DIRECTORY = {}
+
+
+def directory(token, people):
+    """The realm's people come from LDAP only (contract §8.1 "Directory
+    people only": the extension refuses every account that isn't federated
+    to the realm's LDAP provider named lldap). glauth with the bind account
+    svc and people {name: password, or None for a random one}, started, and
+    the federation like core's. Once per mode, before anyone signs in."""
+    DIRECTORY.clear()
+    DIRECTORY["svc"] = (5001, secrets.token_urlsafe(18))
+    for i, (name, pw) in enumerate(people.items()):
+        DIRECTORY[name] = (5002 + i, pw or secrets.token_urlsafe(18))
+    glauth_config(DIRECTORY)
+    ldap("up")
+    ldap_federation(token, DIRECTORY["svc"][1])
+    return DIRECTORY
+
+
 def create_person(token, password, required=("webauthn-register-passwordless",), username="alice"):
+    """A directory person's Keycloak id (the lookup imports them), with the
+    required actions set; password is their LDAP password (directory())."""
+    assert username in DIRECTORY and (password is None or DIRECTORY[username][1] == password), \
+        f"{username} isn't in the directory with that password"
     base = f"{KC}/admin/realms/{REALM}/users"
-    _, headers = http("POST", base, {
-        "username": username, "email": f"{username}@example.com", "firstName": username.title(), "lastName": "Smoke",
-        "enabled": True, "emailVerified": True,
-        "requiredActions": list(required)}, token=token)
-    uid = headers["Location"].rsplit("/", 1)[1]
-    if password:
-        http("PUT", f"{base}/{uid}/reset-password", {"type": "password", "value": password, "temporary": False}, token=token)
+    users, _ = http("GET", f"{base}?" + urllib.parse.urlencode({"username": username, "exact": "true"}), token=token)
+    if len(users or []) != 1 or not users[0].get("federationLink"):
+        raise AssertionError(f"{username} isn't one federated account in Keycloak: {users}")
+    uid = users[0]["id"]
+    if required:
+        # As enroll does on a READ_ONLY LDAP user: the whole representation back.
+        u, _ = http("GET", f"{base}/{uid}", token=token)
+        u["requiredActions"] = list(required)
+        http("PUT", f"{base}/{uid}", u, token=token)
     return uid
 
 
@@ -250,6 +280,7 @@ def main():
 
     password = secrets.token_urlsafe(18)
     token = admin_token()
+    directory(token, {"alice": password})
     uid = create_person(token, password)
 
     server = HTTPServer(("127.0.0.1", 18081), Callback)
@@ -478,6 +509,7 @@ def x509_main():
     threading.Thread(target=crl.serve_forever, daemon=True).start()
 
     token = admin_token()
+    directory(token, {"alice": None})
     uid = create_person(token, None, required=())
     yubikey = leaf_header(os.path.join(pki, "leaves", "yubikey.pem"))
     browser = leaf_header(os.path.join(pki, "leaves", "browser.pem"))
@@ -644,9 +676,7 @@ def latest_login(token, uid, since_ms):
 
 def notice_phase(p, base, root, root_password, alice):
     """D45 / F12: the person's notice at their own next sign-in; never in an impersonated session."""
-    alice_password = secrets.token_urlsafe(18)
-    http("PUT", f"{base}/users/{alice}/reset-password", {"type": "password", "value": alice_password, "temporary": False},
-         token=admin_token())
+    alice_password = DIRECTORY["alice"][1]  # her LDAP password (directory())
     first = notice_record(int(time.time()) - 3600, 26)
     notices = {"alice": [first]}
 
@@ -760,6 +790,7 @@ def impersonation_main():
     _, headers = http("POST", f"{base}/groups", {"name": "lldap_admin"}, token=token)
     gid = headers["Location"].rsplit("/", 1)[1]
     password = secrets.token_urlsafe(18)
+    directory(token, {"root": password, "alice": None})
     root = create_person(token, password, required=(), username="root")
     http("PUT", f"{base}/users/{root}/groups/{gid}", token=token)
     alice = create_person(token, None, required=())
@@ -1122,6 +1153,7 @@ def totp_main():
 
     password = secrets.token_urlsafe(18)
     token = admin_token()
+    directory(token, {"carol": password})
     uid = create_person(token, password, required=(), username="carol")
     server = HTTPServer(("127.0.0.1", 18081), Callback)
     threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -1425,19 +1457,17 @@ def ldap(action):
 
 
 def ldap_federation(token, bind_pw):
-    realm_id, _ = http("GET", f"{KC}/admin/realms/{REALM}", token=token)
-    cfg = {"vendor": ["other"], "connectionUrl": ["ldap://lldap:3890"],
-           "bindDn": [f"cn=svc,ou=svcaccts,ou=users,{LDAP_BASE}"], "bindCredential": [bind_pw], "authType": ["simple"],
-           "usersDn": [f"ou=users,{LDAP_BASE}"], "searchScope": ["2"], "customUserSearchFilter": ["(!(cn=svc))"],
-           "usernameLDAPAttribute": ["cn"], "rdnLDAPAttribute": ["cn"], "uuidLDAPAttribute": ["uidNumber"],
-           "userObjectClasses": ["posixAccount"], "editMode": ["READ_ONLY"], "cachePolicy": ["NO_CACHE"],
-           "removeInvalidUsersEnabled": ["true"], "trustEmail": ["false"], "importEnabled": ["true"],
-           "syncRegistrations": ["false"], "pagination": ["false"], "connectionPooling": ["true"],
-           "connectionTimeout": ["5000"], "readTimeout": ["5000"], "useTruststoreSpi": ["ldapsOnly"],
-           "enabled": ["true"], "priority": ["0"]}
-    http("POST", f"{KC}/admin/realms/{REALM}/components", {
-        "name": "smoke-ldap", "providerId": "ldap", "providerType": "org.keycloak.storage.UserStorageProvider",
-        "parentId": realm_id["id"], "config": cfg}, token=token)
+    """The realm's federation lldap (smoke-realm.json: like core's — NO_CACHE,
+    READ_ONLY, removeInvalidUsers, 5 s timeouts — imported switched off, so
+    the realm has its directory from the start and nobody is looked up in
+    it before glauth runs): svc's password and switched on."""
+    comps, _ = http("GET", f"{KC}/admin/realms/{REALM}/components?" + urllib.parse.urlencode(
+        {"type": "org.keycloak.storage.UserStorageProvider", "name": "lldap"}), token=token)
+    assert len(comps or []) == 1, f"the smoke realm has no single federation lldap: {comps}"
+    comp = comps[0]
+    comp["config"]["bindCredential"] = [bind_pw]
+    comp["config"]["enabled"] = ["true"]
+    http("PUT", f"{KC}/admin/realms/{REALM}/components/{comp['id']}", comp, token=token)
 
 
 def raw(method, url, data):
@@ -1482,14 +1512,10 @@ def outage_main():
     """
     from playwright.sync_api import sync_playwright
 
-    people = {"svc": (5001, secrets.token_urlsafe(18)), "alice": (5002, secrets.token_urlsafe(18)),
-              "bob": (5003, secrets.token_urlsafe(18))}
-    glauth_config(people)
-    ldap("up")
     write_config(["password", "passkey_synced", "passkey_device", "security_key"], False, templates={})
     time.sleep(2)
     token = admin_token()
-    ldap_federation(token, people["svc"][1])
+    people = directory(token, {"alice": None, "bob": None})
     server = HTTPServer(("127.0.0.1", 18081), Callback)
     threading.Thread(target=server.serve_forever, daemon=True).start()
 
@@ -1599,6 +1625,175 @@ def outage_main():
     sys.exit(1 if failures else 0)
 
 
+NOT_IN_DIRECTORY = "This account isn't in the directory; ask your administrator"
+
+
+def directory_main():
+    """`signin.py directory`: the smoke step "directory people only"
+    (contract §8.1). Before the federation the admin API makes two
+    Keycloak-local accounts with passwords: mallory (the directory has a
+    mallory too: Keycloak finds the local one first) and stray (not in the
+    directory). Then:
+      - each one's password sign-in gets the error page (403, the text),
+        nothing lands, and a LOGIN_ERROR not_in_directory with the username;
+      - mallory's direct grant (admin-cli) answers 400 invalid_grant with the
+        text, nothing issued;
+      - alice (the directory's) signs in and refreshes; a confidential
+        client's service account gets client-credentials tokens;
+      - reset credentials (the realm allowing it for this check only) is
+        refused before any account is asked for: the deny page, no username
+        field;
+      - the directory's accounts unlinked (Keycloak-local now): alice's
+        refresh answers 400 invalid_grant with the text, her sessions end
+        within 70 s (the sweep, no browser), her SSO cookie signs nobody in;
+      - the log names the refusals, no password, no error naming portcullis.
+    """
+    from playwright.sync_api import sync_playwright
+
+    token = admin_token()
+    base = f"{KC}/admin/realms/{REALM}"
+    local_pw = {"mallory": secrets.token_urlsafe(18), "stray": secrets.token_urlsafe(18)}
+    local_ids = {}
+    for name, pw in local_pw.items():
+        _, headers = http("POST", f"{base}/users", {"username": name, "email": f"{name}@example.com", "enabled": True,
+                                                    "emailVerified": True, "firstName": name.title(), "lastName": "Local"},
+                          token=token)
+        local_ids[name] = headers["Location"].rsplit("/", 1)[1]
+        http("PUT", f"{base}/users/{local_ids[name]}/reset-password", {"type": "password", "value": pw, "temporary": False},
+             token=token)
+    alice_pw = secrets.token_urlsafe(18)
+    people = directory(token, {"alice": alice_pw, "mallory": None})
+    write_config(["password", "passkey_synced", "passkey_device", "security_key"], False, templates={})
+    time.sleep(2)
+    users, _ = http("GET", f"{base}/users?username=mallory&exact=true", token=token)
+    check(len(users or []) == 1 and users[0]["id"] == local_ids["mallory"] and not users[0].get("federationLink"),
+          "directory: Keycloak finds the local mallory first (the shadow the check is for)")
+    alice = create_person(token, alice_pw, required=())
+    server = HTTPServer(("127.0.0.1", 18081), Callback)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+
+    def refused_events(name, since_ms):
+        evs, _ = http("GET", f"{base}/events?type=LOGIN_ERROR&max=100", token=admin_token())
+        return [e for e in evs or [] if e.get("time", 0) >= since_ms and e.get("error") == "not_in_directory"
+                and (e.get("details") or {}).get("username") == name]
+
+    started = int(time.time() * 1000) - 1000
+    mark = len(log_lines())
+    with sync_playwright() as p:
+        browser = p.chromium.launch()
+        for name, pw in local_pw.items():
+            pg = browser.new_context().new_page()
+            before = len(landed)
+            resp = []
+            pg.on("response", lambda r, resp=resp: resp.append(r.status) if "login-actions/authenticate" in r.url else None)
+            password_sign_in(pg, name, pw)
+            pg.wait_for_load_state("domcontentloaded")
+            pg.wait_for_timeout(1500)
+            text = pg.inner_text("body")
+            check(NOT_IN_DIRECTORY in text and landed_since(before) is None,
+                  f"directory: the Keycloak-local {name} gets the error page, nothing lands")
+            check(403 in resp, f"directory: the page is a 403 (got {resp})")
+            check(len(refused_events(name, started)) >= 1, f"directory: a LOGIN_ERROR not_in_directory for {name}")
+            pg.context.close()
+
+        st, hdr, body = raw("POST", f"{KC}/realms/{REALM}/protocol/openid-connect/token",
+                            {"grant_type": "password", "client_id": "admin-cli", "username": "mallory",
+                             "password": local_pw["mallory"], "scope": "openid"})
+        check(st == 400 and (body or {}).get("error") == "invalid_grant" and "access_token" not in (body or {})
+              and (body or {}).get("error_description") == NOT_IN_DIRECTORY,
+              f"directory: mallory's direct grant answers 400 invalid_grant with the text (got {st} {body})")
+        check("no-store" in (hdr.get("Cache-Control") or ""), "directory: the direct grant answer is no-store")
+        # Security review: without the password the answer never tells a
+        # Keycloak-local account from a directory person or from nobody (the
+        # check runs after the credential steps).
+        seen = len(refused_events("mallory", started))
+        answers = {}
+        for who in ("mallory", "alice", "nobody-here"):
+            st, _, body = raw("POST", f"{KC}/realms/{REALM}/protocol/openid-connect/token",
+                              {"grant_type": "password", "client_id": "admin-cli", "username": who,
+                               "password": secrets.token_urlsafe(18), "scope": "openid"})
+            answers[who] = (st, body)
+        check(len(set(json.dumps(a, sort_keys=True) for a in answers.values())) == 1
+              and (answers["mallory"][1] or {}).get("error") == "invalid_grant"
+              and (answers["mallory"][1] or {}).get("error_description") != NOT_IN_DIRECTORY,
+              f"directory: a wrong password answers the same for a local account, a directory person and nobody ({answers})")
+        check(len(refused_events("mallory", started)) == seen, "directory: a wrong password never reaches the check (no not_in_directory)")
+        texts = {}
+        for who in ("mallory", "nobody-here"):
+            pg = browser.new_context().new_page()
+            password_sign_in(pg, who, secrets.token_urlsafe(18))
+            pg.wait_for_load_state("domcontentloaded")
+            pg.wait_for_timeout(1000)
+            texts[who] = "Invalid username or password" in pg.content() and NOT_IN_DIRECTORY not in pg.inner_text("body")
+            pg.context.close()
+        check(all(texts.values()), f"directory: a wrong password's sign-in page is Keycloak's generic one for both ({texts})")
+
+        ctx = browser.new_context()
+        pg = ctx.new_page()
+        before = len(landed)
+        password_sign_in(pg, "alice", alice_pw)
+        pg.wait_for_url("http://localhost:18081/**", timeout=30000)
+        url = landed_since(before)
+        check(url is not None, "directory: alice, from the directory, signs in with her LDAP password")
+        tok = token_response(code_of(url))
+        st, _, body = refresh(tok["refresh_token"])
+        check(st == 200 and (body or {}).get("access_token"), f"directory: alice's refresh works (got {st})")
+        tok = body if st == 200 else tok
+
+        secret = secrets.token_urlsafe(32)
+        http("POST", f"{base}/clients", {"clientId": "smoke-sa", "publicClient": False, "serviceAccountsEnabled": True,
+                                         "standardFlowEnabled": False, "directAccessGrantsEnabled": False, "secret": secret},
+             token=admin_token())
+        st, _, body = raw("POST", f"{KC}/realms/{REALM}/protocol/openid-connect/token",
+                          {"grant_type": "client_credentials", "client_id": "smoke-sa", "client_secret": secret})
+        check(st == 200 and (body or {}).get("access_token"),
+              f"directory: a service account still gets client-credentials tokens (got {st} {(body or {}).get('error')})")
+
+        # Reset credentials: Keycloak refuses it while the realm doesn't allow
+        # it (core's realm too); allowed here, the flow's first step denies
+        # everyone before any account is known.
+        http("PUT", base, {"resetPasswordAllowed": True}, token=admin_token())
+        rpg = browser.new_context().new_page()
+        rpg.goto(f"{KC}/realms/{REALM}/login-actions/reset-credentials?client_id={CLIENT}")
+        rpg.wait_for_load_state("domcontentloaded")
+        check("Passwords are not reset here" in rpg.inner_text("body") and rpg.locator("input[name=username]").count() == 0,
+              "directory: reset credentials denies before any account is asked for (the deny page, no username field)")
+        rpg.context.close()
+        http("PUT", base, {"resetPasswordAllowed": False}, token=admin_token())
+
+        comps, _ = http("GET", f"{base}/components?type=org.keycloak.storage.UserStorageProvider&name=lldap", token=admin_token())
+        http("POST", f"{base}/user-storage/{comps[0]['id']}/unlink-users", token=admin_token())
+        users, _ = http("GET", f"{base}/users/{alice}", token=admin_token())
+        check(not users.get("federationLink"), "directory: the directory's accounts are unlinked (Keycloak-local now)")
+        st, hdr, body = refresh(tok["refresh_token"])
+        check(st == 400 and (body or {}).get("error") == "invalid_grant" and (body or {}).get("error_description") == NOT_IN_DIRECTORY
+              and "access_token" not in (body or {}),
+              f"directory: alice's refresh answers 400 invalid_grant with the text (got {st} {body})")
+        gone = False
+        for _ in range(70):
+            sessions, _ = http("GET", f"{base}/users/{alice}/sessions", token=admin_token())
+            if not sessions:
+                gone = True
+                break
+            time.sleep(1)
+        check(gone, "directory: the sweep ends alice's sessions within 70 s (no browser involved)")
+        before = len(landed)
+        pg.goto(authorize_url())
+        pg.wait_for_timeout(2000)
+        check(landed_since(before) is None, "directory: alice's SSO cookie signs nobody in")
+        browser.close()
+
+    lines = log_lines()[mark:]
+    for name in local_pw:
+        check(any(f"portcullis: sign-in of {name} refused at" in l for l in lines), f"directory: the log names {name}'s refusal")
+    passwords = list(local_pw.values()) + [v[1] for v in people.values()]
+    check(not [l for l in lines for pw in passwords if pw in l], "directory: no password in Keycloak's log")
+    bad = [l for l in lines if "portcullis" in l.lower() and re.search(r"\bERROR\b|Exception", l)]
+    check(not bad, "directory: no error naming portcullis in Keycloak's log" + "".join("\n    " + l for l in bad[:10]))
+    print(f"{len(failures)} failure(s)")
+    sys.exit(1 if failures else 0)
+
+
 if __name__ == "__main__":
     if sys.argv[1:] == ["x509"]:
         x509_main()
@@ -1608,5 +1803,7 @@ if __name__ == "__main__":
         totp_main()
     elif sys.argv[1:] == ["outage"]:
         outage_main()
+    elif sys.argv[1:] == ["directory"]:
+        directory_main()
     else:
         main()

@@ -66,7 +66,7 @@
   "authenticationFlows": [
     {
       "alias": "portcullis-universal",
-      "description": "Sign-in methods (contract §8.1): the SSO cookie, the invite identity provider (only with kc_idp_hint) or a sign-in method, then the app's sign-in template",
+      "description": "Sign-in methods (contract §8.1): the SSO cookie, the invite identity provider (only with kc_idp_hint) or a sign-in method, directory people only, then the app's sign-in template",
       "providerId": "basic-flow",
       "topLevel": true,
       "builtIn": false,
@@ -76,6 +76,12 @@
           "requirement": "REQUIRED",
           "priority": 10,
           "flowAlias": "portcullis-authenticate"
+        },
+        {
+          "authenticator": "portcullis-directory-only",
+          "authenticatorFlow": false,
+          "requirement": "REQUIRED",
+          "priority": 15
         },
         {
           "authenticator": "portcullis-template",
@@ -259,7 +265,7 @@
     },
     {
       "alias": "portcullis-invite-link",
-      "description": "First login through the invite identity provider: link to the existing (LLDAP) user with that username, never create one",
+      "description": "First login through the invite identity provider: link to the existing (LLDAP) user with that username, never create one; directory people only",
       "providerId": "basic-flow",
       "topLevel": true,
       "builtIn": false,
@@ -275,16 +281,28 @@
           "authenticatorFlow": false,
           "requirement": "REQUIRED",
           "priority": 20
+        },
+        {
+          "authenticator": "portcullis-directory-only",
+          "authenticatorFlow": false,
+          "requirement": "REQUIRED",
+          "priority": 30
         }
       ]
     },
     {
       "alias": "portcullis-invite-session",
-      "description": "After an invite login: only clients with the portcullis-invite-client scope (portcullis-forward-auth), any other is denied; then amr inv and the template check",
+      "description": "After an invite login: directory people only; only clients with the portcullis-invite-client scope (portcullis-forward-auth), any other is denied; then amr inv and the template check",
       "providerId": "basic-flow",
       "topLevel": true,
       "builtIn": false,
       "authenticationExecutions": [
+        {
+          "authenticator": "portcullis-directory-only",
+          "authenticatorFlow": false,
+          "requirement": "REQUIRED",
+          "priority": 5
+        },
         {
           "authenticatorFlow": true,
           "requirement": "CONDITIONAL",
@@ -354,6 +372,82 @@
           "requirement": "REQUIRED",
           "priority": 20,
           "authenticatorConfig": "invite-client-deny"
+        }
+      ]
+    },
+    {
+      "alias": "portcullis-direct-grant",
+      "description": "Direct grant (a client with direct access grants on): Keycloak's own steps, then directory people only once the credentials are checked",
+      "providerId": "basic-flow",
+      "topLevel": true,
+      "builtIn": false,
+      "authenticationExecutions": [
+        {
+          "authenticator": "direct-grant-validate-username",
+          "authenticatorFlow": false,
+          "requirement": "REQUIRED",
+          "priority": 10
+        },
+        {
+          "authenticator": "direct-grant-validate-password",
+          "authenticatorFlow": false,
+          "requirement": "REQUIRED",
+          "priority": 20
+        },
+        {
+          "authenticatorFlow": true,
+          "requirement": "CONDITIONAL",
+          "priority": 30,
+          "flowAlias": "portcullis-direct-grant-otp"
+        },
+        {
+          "authenticator": "portcullis-directory-only",
+          "authenticatorFlow": false,
+          "requirement": "REQUIRED",
+          "priority": 40
+        }
+      ]
+    },
+    {
+      "alias": "portcullis-direct-grant-otp",
+      "description": "Keycloak's own: an authenticator code when the account has one",
+      "providerId": "basic-flow",
+      "topLevel": false,
+      "builtIn": false,
+      "authenticationExecutions": [
+        {
+          "authenticator": "conditional-user-configured",
+          "authenticatorFlow": false,
+          "requirement": "REQUIRED",
+          "priority": 10
+        },
+        {
+          "authenticator": "direct-grant-validate-otp",
+          "authenticatorFlow": false,
+          "requirement": "REQUIRED",
+          "priority": 20
+        }
+      ]
+    },
+    {
+      "alias": "portcullis-reset-credentials",
+      "description": "Reset credentials (reset is off; passwords live in LLDAP, which Keycloak only reads): always denied, the same answer for every username; directory people only behind it",
+      "providerId": "basic-flow",
+      "topLevel": true,
+      "builtIn": false,
+      "authenticationExecutions": [
+        {
+          "authenticator": "deny-access-authenticator",
+          "authenticatorFlow": false,
+          "requirement": "REQUIRED",
+          "priority": 10,
+          "authenticatorConfig": "reset-credentials-deny"
+        },
+        {
+          "authenticator": "portcullis-directory-only",
+          "authenticatorFlow": false,
+          "requirement": "REQUIRED",
+          "priority": 20
         }
       ]
     },
@@ -508,9 +602,17 @@
         "default.reference.value": "inv",
         "default.reference.maxAge": "36000"
       }
+    },
+    {
+      "alias": "reset-credentials-deny",
+      "config": {
+        "denyErrorMessage": "Passwords are not reset here: set yours on the Sign-in page, or ask your administrator."
+      }
     }
   ],
   "browserFlow": "portcullis-universal",
+  "directGrantFlow": "portcullis-direct-grant",
+  "resetCredentialsFlow": "portcullis-reset-credentials",
   "requiredActions": [
     {
       "alias": "webauthn-register",
@@ -666,5 +768,182 @@
         }
       ]
     }
-  ]
+  ],
+  "components": {
+    "org.keycloak.storage.UserStorageProvider": [
+      {
+        "name": "lldap",
+        "providerId": "ldap",
+        "subComponents": {
+          "org.keycloak.storage.ldap.mappers.LDAPStorageMapper": [
+            {
+              "name": "username",
+              "providerId": "user-attribute-ldap-mapper",
+              "subComponents": {},
+              "config": {
+                "ldap.attribute": [
+                  "cn"
+                ],
+                "user.model.attribute": [
+                  "username"
+                ],
+                "is.mandatory.in.ldap": [
+                  "true"
+                ],
+                "read.only": [
+                  "true"
+                ],
+                "always.read.value.from.ldap": [
+                  "true"
+                ]
+              }
+            },
+            {
+              "name": "email",
+              "providerId": "user-attribute-ldap-mapper",
+              "subComponents": {},
+              "config": {
+                "ldap.attribute": [
+                  "mail"
+                ],
+                "user.model.attribute": [
+                  "email"
+                ],
+                "is.mandatory.in.ldap": [
+                  "true"
+                ],
+                "read.only": [
+                  "true"
+                ],
+                "always.read.value.from.ldap": [
+                  "true"
+                ]
+              }
+            },
+            {
+              "name": "first name",
+              "providerId": "user-attribute-ldap-mapper",
+              "subComponents": {},
+              "config": {
+                "ldap.attribute": [
+                  "givenName"
+                ],
+                "user.model.attribute": [
+                  "firstName"
+                ],
+                "is.mandatory.in.ldap": [
+                  "false"
+                ],
+                "read.only": [
+                  "true"
+                ],
+                "always.read.value.from.ldap": [
+                  "true"
+                ]
+              }
+            },
+            {
+              "name": "last name",
+              "providerId": "user-attribute-ldap-mapper",
+              "subComponents": {},
+              "config": {
+                "ldap.attribute": [
+                  "sn"
+                ],
+                "user.model.attribute": [
+                  "lastName"
+                ],
+                "is.mandatory.in.ldap": [
+                  "false"
+                ],
+                "read.only": [
+                  "true"
+                ],
+                "always.read.value.from.ldap": [
+                  "true"
+                ]
+              }
+            }
+          ]
+        },
+        "config": {
+          "vendor": [
+            "other"
+          ],
+          "connectionUrl": [
+            "ldap://lldap:3890"
+          ],
+          "bindDn": [
+            "cn=svc,ou=svcaccts,ou=users,dc=smoke,dc=test"
+          ],
+          "bindCredential": [
+            "set-by-signin.py"
+          ],
+          "authType": [
+            "simple"
+          ],
+          "usersDn": [
+            "ou=users,dc=smoke,dc=test"
+          ],
+          "searchScope": [
+            "2"
+          ],
+          "customUserSearchFilter": [
+            "(!(cn=svc))"
+          ],
+          "usernameLDAPAttribute": [
+            "cn"
+          ],
+          "rdnLDAPAttribute": [
+            "cn"
+          ],
+          "uuidLDAPAttribute": [
+            "uidNumber"
+          ],
+          "userObjectClasses": [
+            "posixAccount"
+          ],
+          "editMode": [
+            "READ_ONLY"
+          ],
+          "cachePolicy": [
+            "NO_CACHE"
+          ],
+          "removeInvalidUsersEnabled": [
+            "true"
+          ],
+          "trustEmail": [
+            "false"
+          ],
+          "importEnabled": [
+            "true"
+          ],
+          "syncRegistrations": [
+            "false"
+          ],
+          "pagination": [
+            "false"
+          ],
+          "connectionPooling": [
+            "true"
+          ],
+          "connectionTimeout": [
+            "5000"
+          ],
+          "readTimeout": [
+            "5000"
+          ],
+          "useTruststoreSpi": [
+            "ldapsOnly"
+          ],
+          "enabled": [
+            "false"
+          ],
+          "priority": [
+            "0"
+          ]
+        }
+      }
+    ]
+  }
 }

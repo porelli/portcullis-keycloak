@@ -1,2 +1,3 @@
 eu.portcullis.signin.ReclassifyFactory
 eu.portcullis.signin.ImpersonationExpiryFactory
+eu.portcullis.signin.DirectoryOnlySweepFactory
