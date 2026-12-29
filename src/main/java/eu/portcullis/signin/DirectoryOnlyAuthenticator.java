@@ -13,16 +13,18 @@ import org.keycloak.models.UserModel;
  * browser flow (after the SSO cookie / sign-in methods, so the cookie path
  * is checked too; the Hub's access-flow copies carry it), the invite
  * identity provider's first-login and post-login flows, the direct grant
- * and reset-credentials flows. Success for a directory person or a
- * service account ({@link DirectoryOnly#of}); otherwise the refusal
- * ({@link DirectoryOnly#refuse}), again on every post: it never succeeds
- * for a refused account.
+ * and reset-credentials flows. Success for a directory person only
+ * ({@link DirectoryOnly.Kind#PERSON}, as the impersonation start requires):
+ * a service account never signs in through a flow (client credentials
+ * runs none), so one that reaches a flow is refused too. Otherwise the
+ * refusal ({@link DirectoryOnly#refuse}), again on every post: it never
+ * succeeds for a refused account.
  */
 public final class DirectoryOnlyAuthenticator implements Authenticator {
     @Override
     public void authenticate(AuthenticationFlowContext context) {
         UserModel user = context.getUser();
-        if (DirectoryOnly.of(context.getRealm(), user) == DirectoryOnly.Kind.REFUSED) {
+        if (DirectoryOnly.of(context.getRealm(), user) != DirectoryOnly.Kind.PERSON) {
             DirectoryOnly.refuse(context, user, DirectoryOnlyAuthenticatorFactory.PROVIDER_ID);
             return;
         }

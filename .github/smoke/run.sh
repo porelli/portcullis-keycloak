@@ -35,8 +35,10 @@
 # its own with Keycloak, and the realm gets an LDAP federation named lldap
 # like core's (NO_CACHE, READ_ONLY, removeInvalidUsers, 5 s timeouts).
 #
-# Every mode starts Keycloak with --features-disabled=impersonation, as core
-# does (contract §8 "Stock impersonation off").
+# Every mode starts Keycloak with
+# --features-disabled=impersonation,ciba,token-exchange-standard, as core
+# does (contract §8 "Stock impersonation off", §8.1 "Directory people only":
+# CIBA and standard token exchange skip the sign-in flows).
 #
 # The admin password is random and only in the environment.
 set -euo pipefail
@@ -153,7 +155,7 @@ elif [ "$MODE" = impersonation ]; then
 else
   kc_args=()
 fi
-kc_args+=(--features-disabled=impersonation)
+kc_args+=(--features-disabled=impersonation,ciba,token-exchange-standard)
 
 docker rm -f "$KC_CONTAINER" >/dev/null 2>&1 || true
 docker run -d --name "$KC_CONTAINER" -p "127.0.0.1:$KC_PORT:8080" \

@@ -1640,6 +1640,9 @@ def directory_main():
         text, nothing issued;
       - alice (the directory's) signs in and refreshes; a confidential
         client's service account gets client-credentials tokens;
+      - reset credentials (the realm allowing it for this check only) is
+        refused before any account is asked for: the deny page, no username
+        field;
       - the directory's accounts unlinked (Keycloak-local now): alice's
         refresh answers 400 invalid_grant with the text, her sessions end
         within 70 s (the sweep, no browser), her SSO cookie signs nobody in;
@@ -1745,6 +1748,18 @@ def directory_main():
                           {"grant_type": "client_credentials", "client_id": "smoke-sa", "client_secret": secret})
         check(st == 200 and (body or {}).get("access_token"),
               f"directory: a service account still gets client-credentials tokens (got {st} {(body or {}).get('error')})")
+
+        # Reset credentials: Keycloak refuses it while the realm doesn't allow
+        # it (core's realm too); allowed here, the flow's first step denies
+        # everyone before any account is known.
+        http("PUT", base, {"resetPasswordAllowed": True}, token=admin_token())
+        rpg = browser.new_context().new_page()
+        rpg.goto(f"{KC}/realms/{REALM}/login-actions/reset-credentials?client_id={CLIENT}")
+        rpg.wait_for_load_state("domcontentloaded")
+        check("Passwords are not reset here" in rpg.inner_text("body") and rpg.locator("input[name=username]").count() == 0,
+              "directory: reset credentials denies before any account is asked for (the deny page, no username field)")
+        rpg.context.close()
+        http("PUT", base, {"resetPasswordAllowed": False}, token=admin_token())
 
         comps, _ = http("GET", f"{base}/components?type=org.keycloak.storage.UserStorageProvider&name=lldap", token=admin_token())
         http("POST", f"{base}/user-storage/{comps[0]['id']}/unlink-users", token=admin_token())

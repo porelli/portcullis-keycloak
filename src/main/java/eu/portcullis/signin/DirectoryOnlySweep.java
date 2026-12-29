@@ -42,7 +42,16 @@ public final class DirectoryOnlySweep implements ScheduledTask {
     /** At most this many accounts a run: the next run continues after the last. */
     static final int MAX_PER_RUN = 20_000;
 
-    /** Where the next run starts (the last id a run reached at its bound), null = the start. Per node: a node that didn't run last starts over. */
+    /**
+     * Where this node's next run starts (the last id a run on this node
+     * reached at its bound), null = the start. A static per node, not
+     * shared: the task is cluster aware (one node runs it per interval,
+     * whichever takes the lock), and each node keeps its own cursor, so a
+     * run continues where the last run <em>on that node</em> stopped. Every
+     * node that runs walks every account in turn; nodes taking turns only
+     * repeat work (ending a refused account's sessions is idempotent). No
+     * cursor in the database is needed; a restart starts over.
+     */
     private static volatile String resumeAfter;
 
     /** Keycloak's calls (a test gives its own). */

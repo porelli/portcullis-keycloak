@@ -55,7 +55,12 @@ public final class DirectoryOnly {
     public enum Kind {
         /** Federated from the realm's LDAP provider: a directory person. */
         PERSON,
-        /** A client's service account (client credentials; never a person). */
+        /**
+         * A client's service account (client credentials; never a person):
+         * kept by the refresh check and the session sweep, refused by every
+         * sign-in flow (the authenticator and the template accept
+         * {@link #PERSON} only).
+         */
         SERVICE_ACCOUNT,
         /** Anything else: refused. */
         REFUSED

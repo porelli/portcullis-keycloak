@@ -127,14 +127,29 @@ class DirectoryOnlyTest {
     }
 
     @Test
-    void aServiceAccountPasses() {
+    void aLiveServiceAccountIsRefusedByEverySignInFlow() {
+        // Persons only (as the impersonation start): client credentials runs
+        // no flow, so a service account reaching one is refused.
         Flow f = new Flow();
         Flow.Person sa = f.person("u-sa", "service-account-portcullis-enroll");
         sa.fake.ret("getFederationLink", null).ret("getServiceAccountClientLink", "c-enroll");
         f.clients.put("c-enroll", Fake.named("enroll").ret("isServiceAccountsEnabled", true).as(ClientModel.class));
+        assertEquals(DirectoryOnly.Kind.SERVICE_ACCOUNT, DirectoryOnly.of(f.realm, sa.model));
         f.user = sa.model;
         new DirectoryOnlyAuthenticator().authenticate(f.context);
-        assertEquals(FlowStatus.SUCCESS, f.status);
+        assertEquals(FlowStatus.FORCE_CHALLENGE, f.status, "the step");
+        assertEquals(List.of(DirectoryOnly.ERROR), f.eventErrors);
+
+        Flow g = new Flow();
+        Flow.Person sa2 = g.person("u-sa", "service-account-portcullis-enroll");
+        sa2.fake.ret("getFederationLink", null).ret("getServiceAccountClientLink", "c-enroll");
+        g.clients.put("c-enroll", Fake.named("enroll").ret("isServiceAccountsEnabled", true).as(ClientModel.class));
+        g.user = sa2.model;
+        SigninConfig cfg = Configs.plain();
+        new TemplateAuthenticator(() -> cfg, n -> null, () -> ImpersonationFile.DENY, java.time.Instant::now, ImpersonationGuard.KEYCLOAK)
+                .authenticate(g.context);
+        assertEquals(FlowStatus.FORCE_CHALLENGE, g.status, "the template");
+        assertEquals(List.of(DirectoryOnly.ERROR), g.eventErrors);
     }
 
     @Test

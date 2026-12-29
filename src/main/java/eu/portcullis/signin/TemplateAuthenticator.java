@@ -142,8 +142,8 @@ public class TemplateAuthenticator implements Authenticator {
         // Defence in depth (contract §8.1 "Directory people only"): every flow runs
         // portcullis-directory-only right after the account is known; a flow
         // that lost that step still never ends with an account the directory
-        // doesn't hold.
-        if (user != null && DirectoryOnly.of(context.getRealm(), user) == DirectoryOnly.Kind.REFUSED) {
+        // doesn't hold. A person only: a service account never runs a flow.
+        if (user != null && DirectoryOnly.of(context.getRealm(), user) != DirectoryOnly.Kind.PERSON) {
             DirectoryOnly.refuse(context, user, TemplateAuthenticatorFactory.PROVIDER_ID);
             return;
         }

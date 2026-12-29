@@ -342,7 +342,8 @@ jobs:
       # username) get the error page and a LOGIN_ERROR not_in_directory at
       # their password sign-in, and 400 invalid_grant at the direct grant; a
       # directory person signs in and refreshes, a service account gets
-      # client-credentials tokens; once the directory's accounts are
+      # client-credentials tokens; reset credentials denies before any
+      # account is asked for; once the directory's accounts are
       # unlinked, the refresh answers 400 invalid_grant and the sweep ends
       # the sessions within 70 s; no password in the log, no error naming
       # portcullis. Every mode's people are LDAP people (glauth, a
